@@ -25,6 +25,8 @@ use windows_sys::{
 };
 
 const CLASS: *const u16 = w!("BirmanGuard.Status.1");
+const REPORT_READY: u32 = WM_APP + 15;
+const TRAY_RETRY: usize = 1;
 const TRAY: u32 = WM_APP + 12;
 const STOP: u32 = WM_APP + 13;
 const OPEN: u32 = WM_APP + 14;
@@ -117,6 +119,13 @@ fn tray(h: HWND, r: &Report, balloon: bool) -> bool {
     }
     let ok = unsafe { Shell_NotifyIconW(if ADDED.get() { NIM_MODIFY } else { NIM_ADD }, &d) != 0 };
     ADDED.set(ok);
+    unsafe {
+        if ok {
+            KillTimer(h, TRAY_RETRY);
+        } else {
+            SetTimer(h, TRAY_RETRY, 3000, None);
+        }
+    }
     ok
 }
 fn refresh(h: HWND) {
@@ -160,12 +169,12 @@ fn pause_label() -> &'static str {
         "Пауза"
     }
 }
+fn send(cmd: Command) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(cmd);
+    }
+}
 fn action(h: HWND, id: usize) {
-    let send = |cmd| {
-        if let Some(tx) = TX.get() {
-            let _ = tx.send(cmd);
-        }
-    };
     unsafe {
         match id {
             1 => {
@@ -231,7 +240,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESU
     unsafe {
         match msg {
             WM_COMMAND => action(h, a & 0xffff),
-            WM_TIMER => refresh(h),
+            REPORT_READY => refresh(h),
+            WM_TIMER if a == TRAY_RETRY => refresh(h),
+            WM_SETTINGCHANGE => send(Command::Changed),
+            WM_WTSSESSION_CHANGE if a as u32 == WTS_SESSION_UNLOCK => send(Command::Changed),
+            WM_POWERBROADCAST
+                if matches!(
+                    a as u32,
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL | PBT_APMRESUMESUSPEND
+                ) =>
+            {
+                send(Command::Changed);
+                return 1;
+            }
             OPEN => action(h, 1),
             WM_CLOSE => action(h, 4),
             WM_SIZE if a == SIZE_MINIMIZED as usize => action(h, 4),
@@ -379,7 +400,13 @@ pub fn run(show: bool) -> Result<()> {
         }
         let (tx, rx) = mpsc::channel();
         TX.set(tx).map_err(|_| "Повторный запуск")?;
-        let worker = thread::spawn(move || monitor::run(rx, &path.join("events.log")));
+        let mut subscriptions = crate::watch::Subscriptions::new(h);
+        let window = h as usize;
+        let worker = thread::spawn(move || {
+            monitor::run(rx, &path.join("events.log"), || {
+                PostMessageW(window as HWND, REPORT_READY, 0, 0) != 0
+            })
+        });
         let added = tray(
             h,
             &Report {
@@ -392,17 +419,23 @@ pub fn run(show: bool) -> Result<()> {
         if show || !added {
             ShowWindow(h, SW_SHOW);
         }
-        if SetTimer(h, 1, 180, None) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(h, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        'pump: loop {
+            if subscriptions.wait() {
+                send(Command::Changed);
+            }
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    break 'pump;
+                }
+                if IsDialogMessageW(h, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
-        let _ = TX.get().unwrap().send(Command::Stop);
+        drop(subscriptions);
+        send(Command::Stop);
         let _ = worker.join();
         DestroyWindow(h);
         DeleteObject(normal);

@@ -313,24 +313,29 @@ fn plain_us(hkl: HKL) -> bool {
             .all(|k| key(k, true).0 == 0)
 }
 
+pub fn loaded_layouts() -> Result<Vec<usize>> {
+    let mut buf = [null_mut(); 256];
+    let n = unsafe { GetKeyboardLayoutList(buf.len() as i32, buf.as_mut_ptr()) };
+    if n <= 0 || n as usize >= buf.len() {
+        return Err("Недоступен список HKL".into());
+    }
+    Ok(buf[..n as usize].iter().map(|p| *p as usize).collect())
+}
+
 impl System for Windows {
     fn prepare(&self, bad: u32, target: usize) -> Result<()> {
         switch_before_removal(bad, target)
     }
     fn read(&self) -> Result<Snapshot> {
-        let mut buf = [null_mut(); 256];
-        let n = unsafe { GetKeyboardLayoutList(buf.len() as i32, buf.as_mut_ptr()) };
-        if n <= 0 || n as usize >= buf.len() {
-            return Err("Недоступен список HKL".into());
-        }
-        let mixed_us = buf[..n as usize]
+        let loaded = loaded_layouts()?;
+        let mixed_us = loaded
             .iter()
-            .any(|&h| h as u32 == MIXED_US && plain_us(h));
+            .any(|&h| h as u32 == MIXED_US && plain_us(h as HKL));
         Ok(Snapshot {
             mixed_us,
             saved: saved()?,
             enabled: self.enabled()?,
-            loaded: buf[..n as usize].iter().map(|p| *p as usize).collect(),
+            loaded,
             replacements: LANGS.map(|l| self.registered(l)),
         })
     }

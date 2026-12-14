@@ -15,6 +15,7 @@ use std::{
 };
 
 pub enum Command {
+    Changed,
     Pause(bool),
     Check,
     Stop,
@@ -70,22 +71,118 @@ fn transient_failure_retries_before_warning() {
     assert_eq!(retry_delay(45).as_secs(), 60);
 }
 
-pub fn run(rx: Receiver<Command>, path: &Path) {
+const QUICK: Duration = Duration::from_secs(5);
+const FULL: Duration = Duration::from_secs(300);
+const DEBOUNCE: Duration = Duration::from_millis(500);
+const MAX_BURST: Duration = Duration::from_secs(2);
+
+struct Schedule {
+    quick: Instant,
+    full: Instant,
+    changes: Option<(Instant, Instant)>,
+    loaded: Vec<usize>,
+}
+impl Schedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            quick: now,
+            full: now,
+            changes: None,
+            loaded: vec![],
+        }
+    }
+    fn changed(&mut self, now: Instant) {
+        let limit = self.changes.map_or(now + MAX_BURST, |(_, limit)| limit);
+        self.changes = Some(((now + DEBOUNCE).min(limit), limit));
+    }
+    fn deadline(&self) -> Instant {
+        self.full
+            .min(self.quick)
+            .min(self.changes.map_or(self.full, |(due, _)| due))
+    }
+    fn completed(&mut self, now: Instant, retry: Option<Instant>) {
+        self.quick = now + QUICK;
+        self.full = retry.map_or(now + FULL, |when| when.min(now + FULL));
+        self.changes = None;
+    }
+    fn due(&mut self, now: Instant, read: impl FnOnce() -> Result<Vec<usize>>) -> bool {
+        if now >= self.full || self.changes.is_some_and(|(due, _)| now >= due) {
+            return true;
+        }
+        if now < self.quick {
+            return false;
+        }
+        self.quick = now + QUICK;
+        let Ok(mut current) = read() else { return true };
+        current.sort_unstable();
+        current != self.loaded
+    }
+}
+
+fn publish(report: Report, notify: &impl Fn() -> bool) {
+    let mut current = REPORT.lock().unwrap();
+    if current.as_ref() != Some(&report) {
+        *current = Some(report);
+        drop(current);
+        if !notify() {
+            // Queue full: allow the next check to post the same result again.
+            *REPORT.lock().unwrap() = None;
+        }
+    }
+}
+
+pub fn run(rx: Receiver<Command>, path: &Path, notify: impl Fn() -> bool) {
+    run_with(
+        rx,
+        path,
+        notify,
+        Windows::open,
+        crate::native::loaded_layouts,
+    )
+}
+
+pub(crate) fn run_with<S: System>(
+    rx: Receiver<Command>,
+    path: &Path,
+    notify: impl Fn() -> bool,
+    open: impl Fn() -> Result<S>,
+    read_loaded: impl Fn() -> Result<Vec<usize>>,
+) {
+    let mut schedule = Schedule::new(Instant::now());
+
     let mut paused = false;
-    let mut retry = Instant::now();
+    let mut retry: Option<Instant> = None;
     let mut failures = 0u32;
     let mut last_error = String::new();
     let mut last = String::new();
     log(path, "Мониторинг запущен");
     loop {
+        if !schedule.due(Instant::now(), &read_loaded) {
+            let timeout = schedule
+                .deadline()
+                .saturating_duration_since(Instant::now());
+            match rx.recv_timeout(timeout) {
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Changed) => schedule.changed(Instant::now()),
+                Ok(command) => {
+                    if let Command::Pause(p) = command {
+                        paused = p;
+                    }
+                    retry = None;
+                    schedule.full = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+            continue;
+        }
         let mut stop = false;
         let mut poll = || -> Result<Report> {
-            let sys = Windows::open()?;
+            let sys = open()?;
             let mut state = sys.read()?;
             if !state.needs_fix() || paused {
                 failures = 0;
                 last_error.clear();
-                retry = Instant::now();
+                retry = None;
             }
             let mut detail = last_error.clone();
             let duplicates = |s: &layouts::Snapshot| {
@@ -96,32 +193,47 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            if !paused && state.needs_fix() && Instant::now() >= retry {
-                *REPORT.lock().unwrap() = Some(Report {
-                    color: 3,
-                    notify: false,
-                    tip: format!("Найдены дубли · {}", duplicates(&state)),
-                    title: "Убираю стандартные раскладки".into(),
-                    rows: state.summary(),
-                    detail: "Проверяю, что типографские раскладки доступны.".into(),
-                });
-                std::thread::sleep(Duration::from_millis(900));
-                match rx.try_recv() {
-                    Ok(Command::Pause(true)) => {
-                        paused = true;
+            if !paused && state.needs_fix() && retry.is_none_or(|t| Instant::now() >= t) {
+                publish(
+                    Report {
+                        color: 3,
+                        notify: false,
+                        tip: format!("Найдены дубли · {}", duplicates(&state)),
+                        title: "Убираю стандартные раскладки".into(),
+                        rows: state.summary(),
+                        detail: "Проверяю, что типографские раскладки доступны.".into(),
+                    },
+                    &notify,
+                );
+                let until = Instant::now() + Duration::from_millis(900);
+                while Instant::now() < until {
+                    match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        Ok(Command::Pause(p)) => {
+                            paused = p;
+                            if paused {
+                                failures = 0;
+                                last_error.clear();
+                                detail.clear();
+                                retry = None;
+                                break;
+                            }
+                        }
+                        Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                            stop = true;
+                            return Err("Остановка".into());
+                        }
+                        // fix reads a fresh snapshot before making any changes.
+                        Ok(Command::Changed | Command::Check) => (),
+                        Err(RecvTimeoutError::Timeout) => break,
                     }
-                    Ok(Command::Stop) => {
-                        stop = true;
-                        return Err("Остановка".into());
-                    }
-                    _ => (),
                 }
             }
-            if !paused && state.needs_fix() && Instant::now() >= retry {
+            if !paused && state.needs_fix() && retry.is_none_or(|t| Instant::now() >= t) {
                 log(path, &format!("До исправления\n{}", state.details()));
                 match layouts::fix(&sys) {
                     Ok(s) => {
                         state = s;
+                        retry = None;
                         failures = 0;
                         last_error.clear();
                         detail.clear();
@@ -129,7 +241,7 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                     }
                     Err(e) => {
                         failures = failures.saturating_add(1);
-                        retry = Instant::now() + retry_delay(failures);
+                        retry = Some(Instant::now() + retry_delay(failures));
                         detail = if failures == 1 {
                             format!("{e} Повтор через 5 секунд.")
                         } else {
@@ -149,7 +261,7 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
             };
             if detail.is_empty() {
                 detail = if paused {
-                    "Автоисправление выключено. Состояние обновляется каждые 5 секунд."
+                    "Автоисправление выключено. Контроль изменений продолжается."
                 } else if state.needs_fix() {
                     "Переключитесь на Бирмана. Повторная попытка в течение минуты."
                 } else if layouts::LANGS.iter().any(|l| !state.ready(*l)) {
@@ -157,7 +269,7 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                 } else if !state.only_birman() {
                     "Есть дополнительные раскладки. Неизвестные варианты оставлены без изменений."
                 } else {
-                    "Проверка каждые 5 секунд. Закрытие окна сворачивает программу в трей."
+                    "Контроль изменений включён. Полная проверка раз в 5 минут."
                 }
                 .into();
             }
@@ -172,16 +284,31 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                 }
                 _ => "Проверьте установку раскладок Бирмана".into(),
             };
+            let rows = state.summary();
+            let warn = color == 3 && (failures >= 2 || !state.needs_fix());
+            schedule.loaded = state.loaded;
+            schedule.loaded.sort_unstable();
             Ok(Report {
                 color,
-                notify: color == 3 && (failures >= 2 || !state.needs_fix()),
+                notify: warn,
                 tip,
                 title: title.into(),
-                rows: state.summary(),
+                rows,
                 detail,
             })
         };
-        let report = poll().unwrap_or_else(|e| Report {
+        let result = poll();
+        let now = Instant::now();
+        // A failed read needs its own retry, independent of the fix backoff.
+        schedule.completed(
+            now,
+            if result.is_err() {
+                Some(now + QUICK)
+            } else {
+                retry
+            },
+        );
+        let report = result.unwrap_or_else(|e| Report {
             color: 4,
             notify: false,
             tip: "Ошибка проверки".into(),
@@ -197,16 +324,66 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
             log(path, &line);
             last = line;
         }
-        *REPORT.lock().unwrap() = Some(report);
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(Command::Pause(p)) => {
-                paused = p;
-                retry = Instant::now();
-            }
-            Ok(Command::Check) => retry = Instant::now(),
-            Err(RecvTimeoutError::Timeout) => (),
-        }
+        publish(report, &notify);
     }
     log(path, "Мониторинг остановлен");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stable(now: Instant) -> Schedule {
+        let mut s = Schedule::new(now);
+        assert!(s.due(now, || panic!("startup must read the full state")));
+        s.loaded = vec![1, 2];
+        s.completed(now, None);
+        s
+    }
+    #[test]
+    fn sixty_quick_ticks_need_one_full_check() {
+        let t = Instant::now();
+        let mut s = stable(t);
+        for i in 1..60 {
+            assert_eq!(s.deadline(), t + QUICK * i);
+            assert!(!s.due(t + QUICK * i, || Ok(vec![2, 1])));
+        }
+        assert_eq!(s.deadline(), t + FULL);
+        assert!(s.due(t + FULL, || panic!("full check includes HKL")));
+    }
+    #[test]
+    fn hkl_fallback_detects_addition_removal_replacement_and_errors() {
+        let t = Instant::now();
+        for next in [vec![1, 2, 3], vec![1], vec![1, 3]] {
+            assert!(stable(t).due(t + QUICK, || Ok(next)));
+        }
+        assert!(stable(t).due(t + QUICK, || Err("HKL unavailable".into())));
+    }
+    #[test]
+    fn notification_burst_coalesces_and_cannot_starve_check() {
+        let t = Instant::now();
+        let mut s = stable(t);
+        s.changed(t);
+        s.changed(t + Duration::from_millis(350));
+        assert_eq!(s.deadline(), t + Duration::from_millis(850));
+        assert!(!s.due(t + DEBOUNCE, || unreachable!()));
+        for i in 4..20 {
+            s.changed(t + Duration::from_millis(i * 100));
+        }
+        assert_eq!(s.deadline(), t + MAX_BURST);
+        assert!(s.due(t + MAX_BURST, || unreachable!()));
+        s.completed(t + MAX_BURST, None);
+        assert_eq!(s.deadline(), t + MAX_BURST + QUICK);
+    }
+    #[test]
+    fn registry_events_do_not_postpone_retry() {
+        let t = Instant::now();
+        let mut s = stable(t);
+        let retry = t + QUICK;
+        s.completed(t, Some(retry));
+        s.changed(t);
+        assert!(s.due(t + DEBOUNCE, || unreachable!()));
+        s.completed(t + DEBOUNCE, Some(retry));
+        assert_eq!(s.deadline(), retry);
+        assert!(s.due(retry, || unreachable!()));
+    }
 }

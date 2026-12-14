@@ -222,3 +222,66 @@ fn strict_registration() {
         assert!(English.replacement(English.dll(), id).is_none());
     }
 }
+
+#[test]
+fn worker_handles_burst_pause_during_warning_resume_and_stop() {
+    use crate::monitor::{Command, REPORT, run_with};
+    use std::{sync::mpsc, time::Duration};
+    let (tx, rx) = mpsc::channel();
+    let (updates, reports) = mpsc::channel();
+    let (opened, checks) = mpsc::channel();
+    let (states, next) = mpsc::channel();
+    let log = std::env::temp_dir().join(format!("birman-test-{}.log", std::process::id()));
+    let path = log.clone();
+    let worker = std::thread::spawn(move || {
+        run_with(
+            rx,
+            &path,
+            || {
+                updates
+                    .send(REPORT.lock().unwrap().as_ref().unwrap().color)
+                    .is_ok()
+            },
+            || {
+                opened.send(()).unwrap();
+                Ok(next.recv_timeout(Duration::from_secs(3)).unwrap())
+            },
+            || Ok(clean().read()?.loaded),
+        )
+    });
+    let expect = |color| {
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(reports.recv_timeout(Duration::from_secs(3)).unwrap(), color);
+    };
+    states.send(clean()).unwrap();
+    expect(2);
+    states.send(dirty()).unwrap();
+    for _ in 0..20 {
+        tx.send(Command::Changed).unwrap();
+    }
+    expect(3);
+    tx.send(Command::Changed).unwrap();
+    tx.send(Command::Pause(true)).unwrap();
+    assert_eq!(reports.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+    states.send(dirty()).unwrap();
+    tx.send(Command::Pause(false)).unwrap();
+    expect(3);
+    assert_eq!(reports.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
+    // The correction's own signals cause one verification, no further UI work.
+    states.send(clean()).unwrap();
+    for _ in 0..5 {
+        tx.send(Command::Changed).unwrap();
+    }
+    checks.recv_timeout(Duration::from_secs(3)).unwrap();
+    states.send(clean()).unwrap();
+    tx.send(Command::Check).unwrap();
+    checks.recv_timeout(Duration::from_secs(2)).unwrap();
+    tx.send(Command::Stop).unwrap();
+    worker.join().unwrap();
+    assert!(reports.try_recv().is_err());
+    assert!(checks.try_recv().is_err());
+    let events = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(log).unwrap();
+    assert_eq!(events.matches("До исправления").count(), 1);
+    assert_eq!(events.matches("После исправления").count(), 1);
+}
