@@ -160,31 +160,61 @@ fn saved() -> Result<Vec<(String, Vec<String>)>> {
     Ok(saved)
 }
 
-fn foreground() -> Result<(HWND, u32)> {
+// Explorer and the remote desktop shell can temporarily leave a stale foreground
+// handle at sign-in. Prefer the input focus, then the active top-level window.
+fn first_live(candidates: [HWND; 3], thread_id: impl Fn(HWND) -> u32) -> Option<(HWND, u32)> {
+    candidates
+        .into_iter()
+        .filter(|w| !w.is_null())
+        .find_map(|w| {
+            let id = thread_id(w);
+            (id != 0).then_some((w, id))
+        })
+}
+fn foreground() -> Option<(HWND, u32)> {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return Err("Сейчас нет активного окна. Проверю ещё раз.".into());
-        }
-        let thread = GetWindowThreadProcessId(hwnd, null_mut());
-        if thread == 0 {
-            return Err("Активное окно сменилось.".into());
-        }
         let mut info = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let focus = if GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndFocus.is_null() {
-            info.hwndFocus
-        } else {
-            hwnd
-        };
-        let id = GetWindowThreadProcessId(focus, null_mut());
-        if id == 0 {
-            return Err("Фокус окна изменился.".into());
+        if GetGUIThreadInfo(0, &mut info) == 0 {
+            info = Default::default();
         }
-        Ok((focus, id))
+        first_live(
+            [info.hwndFocus, info.hwndActive, GetForegroundWindow()],
+            |w| {
+                let mut process = 0;
+                GetWindowThreadProcessId(w, &mut process)
+            },
+        )
     }
+}
+#[test]
+fn stale_focus_uses_active_window() {
+    let focus = std::ptr::dangling_mut::<std::ffi::c_void>();
+    let active = 2usize as HWND;
+    assert_eq!(
+        first_live([focus, active, null_mut()], |w| if w == active {
+            17
+        } else {
+            0
+        }),
+        Some((active, 17))
+    );
+}
+#[test]
+fn no_target_for_dead_windows() {
+    assert_eq!(
+        first_live(
+            [
+                std::ptr::dangling_mut::<std::ffi::c_void>(),
+                null_mut(),
+                null_mut()
+            ],
+            |_| 0
+        ),
+        None
+    );
 }
 fn current(thread: u32) -> Result<u32> {
     let h = unsafe { GetKeyboardLayout(thread) };
@@ -194,10 +224,22 @@ fn current(thread: u32) -> Result<u32> {
     Ok(h as u32)
 }
 fn switch_before_removal(bad: u32, target: usize) -> Result<()> {
-    let (window, thread) = foreground()?;
-    if current(thread)? == bad {
-        if foreground()? != (window, thread) {
-            return Err("Окно сменилось до переключения.".into());
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(40));
+    // If no application owns input yet there is no external window to switch.
+    // Allow sign-in to settle, then release our own thread's previous HKL.
+    let mut active = foreground();
+    for _ in 0..6 {
+        if active.is_some() {
+            break;
+        }
+        wait();
+        active = foreground();
+    }
+    if let Some((window, thread)) = active
+        && current(thread)? == bad
+    {
+        if foreground() != active {
+            return Err("Фокус изменился до переключения.".into());
         }
         if unsafe { PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, target as isize) } == 0 {
             return Err(format!(
@@ -207,8 +249,8 @@ fn switch_before_removal(bad: u32, target: usize) -> Result<()> {
             .into());
         }
         for _ in 0..25 {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            if foreground()? != (window, thread) {
+            wait();
+            if foreground() != active {
                 return Err("Окно сменилось, удаление отложено.".into());
             }
             if current(thread)? != bad {
@@ -219,8 +261,7 @@ fn switch_before_removal(bad: u32, target: usize) -> Result<()> {
             return Err("Окно не подтвердило переключение на Бирмана.".into());
         }
     }
-    // The worker may have inherited the old HKL too. Do not alter other applications.
-    if current(0)? == bad {
+    if current(0)? == bad || active.is_none() {
         unsafe {
             ActivateKeyboardLayout(target as HKL, 0);
         }
@@ -228,12 +269,17 @@ fn switch_before_removal(bad: u32, target: usize) -> Result<()> {
             return Err("Не удалось переключить поток мониторинга.".into());
         }
     }
-    if foreground()? != (window, thread) || current(thread)? == bad {
-        return Err("Раскладка или окно изменились, удаление отложено.".into());
+    let final_focus = foreground();
+    if active.is_some() && final_focus != active {
+        return Err("Фокус изменился, удаление отложено.".into());
+    }
+    if let Some((_, thread)) = final_focus
+        && current(thread)? == bad
+    {
+        return Err("Стандартная раскладка снова активна.".into());
     }
     Ok(())
 }
-
 // Probe fixed, synthetic key states only. Bit 2 preserves the thread's keyboard state.
 // This session-only US keyboard can appear with a Russian language identifier.
 fn plain_us(hkl: HKL) -> bool {
