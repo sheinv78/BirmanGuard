@@ -4,3 +4,4 @@ running-*.txt
 *.lnk
 .vscode/
 .idea/
+dist/

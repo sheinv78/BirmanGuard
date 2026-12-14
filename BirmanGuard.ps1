@@ -4,7 +4,8 @@
   Контроль стандартных клавиатур US и Russian при установленных раскладках Бирмана.
 .DESCRIPTION
   Без параметров — только диагностика. -Fix — однократная коррекция.
-  -Install — копия в LocalAppData и ярлык в автозагрузке текущего пользователя.
+  -Install — копия в LocalAppData и ярлыки автозагрузки, рабочего стола и «Пуска».
+  -Start — запуск установленной копии без создания второго экземпляра.
   -Uninstall — остановка и удаление автозапуска. Журнал остаётся.
   -Watch — внутренний режим. Администратор не нужен.
   Удаляются исключительно 0409:00000409 и 0419:00000419 при наличии их
@@ -16,10 +17,12 @@ param(
     [Parameter(ParameterSetName='Status')][switch]$Status,
     [Parameter(ParameterSetName='Fix',Mandatory)][switch]$Fix,
     [Parameter(ParameterSetName='Install',Mandatory)][switch]$Install,
+    [Parameter(ParameterSetName='Start',Mandatory)][switch]$Start,
     [Parameter(ParameterSetName='Uninstall',Mandatory)][switch]$Uninstall,
     [Parameter(ParameterSetName='Watch',Mandatory)][switch]$Watch
 )
 $ErrorActionPreference = 'Stop'
+if ($Install -and [Console]::IsErrorRedirected) { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }
 Set-StrictMode -Version 2
 $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BirmanLayoutGuard'
 $copy = Join-Path $root 'BirmanGuard.ps1'
@@ -30,6 +33,53 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $lockName = 'Local\BirmanLayoutGuard_' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $ready = Join-Path $root "running-$session.txt"
 $watchArgs = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "' + $copy + '" -Watch'
+
+function Get-GuardShortcuts {
+    $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'BirmanGuard'
+    $launch = '-NoLogo -NoProfile -WindowStyle Hidden -File "' + $copy + '" -Start'
+    $console = '-NoLogo -NoProfile -NoExit -File "' + $copy + '" '
+    @(
+        @{Path=(Join-Path $desktop 'BirmanGuard.lnk'); Args=$launch; Caption='Запустить BirmanGuard'}
+        @{Path=(Join-Path $menu 'BirmanGuard.lnk'); Args=$launch; Caption='Запустить BirmanGuard'}
+        @{Path=(Join-Path $menu 'Проверить раскладки.lnk'); Args=($console + '-Status'); Caption='Проверить раскладки'}
+        @{Path=(Join-Path $menu 'Удалить BirmanGuard.lnk'); Args=($console + '-Uninstall'); Caption='Удалить BirmanGuard'}
+    )
+}
+
+function Set-GuardShortcuts([ValidateSet('Check','Save','Remove')]$Mode) {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($entry in Get-GuardShortcuts) {
+        $path = $entry.Path
+        $exists = Test-Path -LiteralPath $path
+        if ($exists) {
+            $old = $shell.CreateShortcut($path)
+            if ($old.TargetPath -ne $engine -or $old.Arguments -ne $entry.Args) {
+                throw "Обнаружен чужой ярлык $path. Он оставлен без изменений."
+            }
+        }
+        if ($Mode -eq 'Remove' -and $exists) { Remove-Item -LiteralPath $path }
+        if ($Mode -eq 'Save') {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            $shortcut = $shell.CreateShortcut($path)
+            $shortcut.TargetPath = $engine
+            $shortcut.Arguments = $entry.Args
+            $shortcut.WorkingDirectory = $root
+            $shortcut.Description = $entry.Caption
+            if ($entry.Args.EndsWith(' -Start')) {
+                $shortcut.IconLocation = (Join-Path ([Environment]::SystemDirectory) 'osk.exe') + ',0'
+                $shortcut.WindowStyle = 7
+            }
+            $shortcut.Save()
+        }
+    }
+    if ($Mode -eq 'Remove') {
+        $folder = Join-Path ([Environment]::GetFolderPath('Programs')) 'BirmanGuard'
+        if ([IO.Directory]::Exists($folder) -and ![IO.Directory]::GetFileSystemEntries($folder).Length) {
+            [IO.Directory]::Delete($folder,$false)
+        }
+    }
+}
 
 function Assert-GuardCopy {
     if (Test-Path -LiteralPath $copy) {
@@ -73,9 +123,45 @@ function Stop-GuardStartup {
 
 if ($Uninstall) {
     Assert-GuardCopy
+    Set-GuardShortcuts Check
     Stop-GuardStartup
+    Set-GuardShortcuts Remove
     if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy }
     Write-Host "Автозапуск отключён. Изменения раскладок не отменялись. Журнал, если он есть, оставлен в $root."
+    return
+}
+
+function Start-GuardProcess {
+    if (Test-GuardRunning) { return }
+    if (Test-Path -LiteralPath $ready) { Remove-Item -LiteralPath $ready }
+    $process = Start-Process -FilePath $engine -ArgumentList $watchArgs -WindowStyle Hidden -PassThru
+    for ($i=0; $i -lt 60; $i++) {
+        if ([IO.File]::Exists($ready) -and [IO.File]::ReadAllText($ready) -eq [string]$process.Id -and !$process.HasExited) {
+            return
+        }
+        if ($process.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Не удалось подтвердить запуск. Проверьте журнал $log и политику запуска скриптов."
+}
+
+if ($Start) {
+    Add-Type -AssemblyName System.Windows.Forms
+    try {
+        Assert-GuardCopy
+        if (![IO.File]::Exists($copy) -or ![IO.File]::Exists($startup)) {
+            throw 'Копия скрипта или ярлык автозагрузки отсутствует. Повторите установку BirmanGuard.'
+        }
+        if (Test-GuardRunning) { $message = 'Контроль раскладок уже работает.' }
+        else {
+            Start-GuardProcess
+            $message = 'Контроль раскладок запущен.'
+        }
+        [void][Windows.Forms.MessageBox]::Show($message,'BirmanGuard','OK','Information')
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'BirmanGuard','OK','Error')
+        throw
+    }
     return
 }
 
@@ -322,10 +408,10 @@ if ($Install) {
     Assert-GuardCopy
     if (![Environment]::Is64BitProcess) { throw 'Запустите установку в 64-разрядном PowerShell.' }
     if (!(Test-Path -LiteralPath (Split-Path -Parent $startup))) { throw 'Папка автозагрузки недоступна.' }
+    Set-GuardShortcuts Check
     [void][IO.Directory]::CreateDirectory($root)
     Stop-GuardStartup
     if ($PSCommandPath -ne $copy) { Copy-Item -LiteralPath $PSCommandPath -Destination $copy -Force }
-    if (Test-Path -LiteralPath $ready) { Remove-Item -LiteralPath $ready }
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
     $link.TargetPath = $engine
     $link.Arguments = $watchArgs
@@ -334,16 +420,9 @@ if ($Install) {
     $link.WindowStyle = 7
     $link.Save()
     try {
-        $process = Start-Process -FilePath $engine -ArgumentList $watchArgs -WindowStyle Hidden -PassThru
-        for ($i=0; $i -lt 60 -and !$process.HasExited; $i++) {
-            if ([IO.File]::Exists($ready) -and [IO.File]::ReadAllText($ready) -eq [string]$process.Id) { break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($process.HasExited -or ![IO.File]::Exists($ready) -or
-            [IO.File]::ReadAllText($ready) -ne [string]$process.Id) {
-            throw "Не удалось подтвердить запуск. Проверьте журнал $log и политику запуска скриптов."
-        }
-        Write-Host "Контроль включён. PID $($process.Id). Проверка каждые 5 секунд. Журнал $log"
+        Start-GuardProcess
+        Set-GuardShortcuts Save
+        Write-Host "Контроль включён. Проверка каждые 5 секунд. Журнал $log"
     } catch {
         if (Test-Path -LiteralPath $startup) { Remove-Item -LiteralPath $startup }
         throw
