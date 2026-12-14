@@ -7,7 +7,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     System::{LibraryLoader::*, Registry::*, SystemInformation::GetSystemDirectoryW},
-    UI::Input::KeyboardAndMouse::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 #[repr(C)]
@@ -136,7 +136,11 @@ fn saved() -> Result<Vec<(String, Vec<String>)>> {
             if !l.accepts(&tag) {
                 continue;
             }
-            for tip in [l.good_tip(), l.bad_tip()] {
+            let mut names = vec![l.good_tip(), l.bad_tip()];
+            if l == Language::Russian {
+                names.push(MIXED_TIP.into());
+            }
+            for tip in names {
                 match value(
                     HKEY_CURRENT_USER,
                     &format!(r"{base}\{tag}"),
@@ -155,14 +159,129 @@ fn saved() -> Result<Vec<(String, Vec<String>)>> {
     }
     Ok(saved)
 }
+
+fn foreground() -> Result<(HWND, u32)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return Err("Сейчас нет активного окна. Проверю ещё раз.".into());
+        }
+        let thread = GetWindowThreadProcessId(hwnd, null_mut());
+        if thread == 0 {
+            return Err("Активное окно сменилось.".into());
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let focus = if GetGUIThreadInfo(thread, &mut info) != 0 && !info.hwndFocus.is_null() {
+            info.hwndFocus
+        } else {
+            hwnd
+        };
+        let id = GetWindowThreadProcessId(focus, null_mut());
+        if id == 0 {
+            return Err("Фокус окна изменился.".into());
+        }
+        Ok((focus, id))
+    }
+}
+fn current(thread: u32) -> Result<u32> {
+    let h = unsafe { GetKeyboardLayout(thread) };
+    if h.is_null() {
+        return Err("Не удалось определить активную раскладку.".into());
+    }
+    Ok(h as u32)
+}
+fn switch_before_removal(bad: u32, target: usize) -> Result<()> {
+    let (window, thread) = foreground()?;
+    if current(thread)? == bad {
+        if foreground()? != (window, thread) {
+            return Err("Окно сменилось до переключения.".into());
+        }
+        if unsafe { PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, target as isize) } == 0 {
+            return Err(format!(
+                "Окно не приняло запрос смены раскладки ({})",
+                io::Error::last_os_error()
+            )
+            .into());
+        }
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            if foreground()? != (window, thread) {
+                return Err("Окно сменилось, удаление отложено.".into());
+            }
+            if current(thread)? != bad {
+                break;
+            }
+        }
+        if current(thread)? != target as u32 {
+            return Err("Окно не подтвердило переключение на Бирмана.".into());
+        }
+    }
+    // The worker may have inherited the old HKL too. Do not alter other applications.
+    if current(0)? == bad {
+        unsafe {
+            ActivateKeyboardLayout(target as HKL, 0);
+        }
+        if current(0)? != target as u32 {
+            return Err("Не удалось переключить поток мониторинга.".into());
+        }
+    }
+    if foreground()? != (window, thread) || current(thread)? == bad {
+        return Err("Раскладка или окно изменились, удаление отложено.".into());
+    }
+    Ok(())
+}
+
+// Probe fixed, synthetic key states only. Bit 2 preserves the thread's keyboard state.
+// This session-only US keyboard can appear with a Russian language identifier.
+fn plain_us(hkl: HKL) -> bool {
+    let key = |vk: u32, altgr: bool| {
+        let mut state = [0u8; 256];
+        state[vk as usize] = 128;
+        if altgr {
+            for k in [0x11, 0x12, 0xa2, 0xa5] {
+                state[k] = 128;
+            }
+        }
+        let mut out = [0u16; 8];
+        let n = unsafe {
+            ToUnicodeEx(
+                vk,
+                MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl),
+                state.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as i32,
+                4,
+                hkl,
+            )
+        };
+        (n, out[0])
+    };
+    b"AQWZ"
+        .iter()
+        .all(|&k| key(k as u32, false) == (1, k.to_ascii_lowercase() as u16))
+        && [0xbc, 0xbe, 0xbd, 0xbf, 0x48]
+            .into_iter()
+            .all(|k| key(k, true).0 == 0)
+}
+
 impl System for Windows {
+    fn prepare(&self, bad: u32, target: usize) -> Result<()> {
+        switch_before_removal(bad, target)
+    }
     fn read(&self) -> Result<Snapshot> {
         let mut buf = [null_mut(); 256];
         let n = unsafe { GetKeyboardLayoutList(buf.len() as i32, buf.as_mut_ptr()) };
         if n <= 0 || n as usize >= buf.len() {
             return Err("Недоступен список HKL".into());
         }
+        let mixed_us = buf[..n as usize]
+            .iter()
+            .any(|&h| h as u32 == MIXED_US && plain_us(h));
         Ok(Snapshot {
+            mixed_us,
             saved: saved()?,
             enabled: self.enabled()?,
             loaded: buf[..n as usize].iter().map(|p| *p as usize).collect(),
@@ -178,7 +297,9 @@ impl System for Windows {
         Ok(())
     }
     fn unload(&self, l: Language, h: usize) -> Result<()> {
-        if h as u32 != l.standard() {
+        if h as u32 != l.standard()
+            && !(l == Language::English && h as u32 == MIXED_US && plain_us(h as HKL))
+        {
             return Err("Неизвестная раскладка".into());
         }
         if unsafe { UnloadKeyboardLayout(h as HKL) } == 0 {

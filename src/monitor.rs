@@ -49,7 +49,7 @@ pub(crate) fn indicator(s: &layouts::Snapshot, paused: bool) -> u16 {
         4
     } else if layouts::LANGS.into_iter().any(|l| s.extra(l)) {
         3
-    } else if layouts::LANGS.into_iter().all(|l| s.ready(l)) {
+    } else if s.only_birman() {
         2
     } else {
         4
@@ -154,6 +154,8 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                     "Переключитесь на Бирмана. Повторная попытка в течение минуты."
                 } else if layouts::LANGS.iter().any(|l| !state.ready(*l)) {
                     "Без подтверждённой замены стандартная раскладка сохраняется."
+                } else if !state.only_birman() {
+                    "Есть дополнительные раскладки. Неизвестные варианты оставлены без изменений."
                 } else {
                     "Проверка каждые 5 секунд. Закрытие окна сворачивает программу в трей."
                 }
@@ -165,6 +167,9 @@ pub fn run(rx: Receiver<Command>, path: &Path) {
                 2 => "Обе раскладки Бирмана активны".into(),
                 3 => format!("Остались стандартные · {extra}"),
                 _ if paused => "Пауза".into(),
+                _ if layouts::LANGS.into_iter().all(|l| state.ready(l)) => {
+                    "Есть дополнительные раскладки".into()
+                }
                 _ => "Проверьте установку раскладок Бирмана".into(),
             };
             Ok(Report {

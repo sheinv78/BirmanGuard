@@ -9,6 +9,8 @@ use std::cell::RefCell;
 struct Fake {
     state: RefCell<Snapshot>,
     busy: bool,
+    refuse: bool,
+    switches: RefCell<Vec<(u32, usize)>>,
     lose_replacement: bool,
     ignore_remove: bool,
 }
@@ -17,6 +19,13 @@ impl System for Fake {
         Ok(self.state.borrow().clone())
     }
     fn settle(&self) {}
+    fn prepare(&self, bad: u32, target: usize) -> Result<()> {
+        self.switches.borrow_mut().push((bad, target));
+        if self.refuse {
+            return Err("rejected".into());
+        }
+        Ok(())
+    }
     fn remove_tip(&self, l: Language) -> Result<()> {
         let mut s = self.state.borrow_mut();
         assert!(s.ready(l));
@@ -35,13 +44,57 @@ impl System for Fake {
     fn unload(&self, l: Language, h: usize) -> Result<()> {
         let mut s = self.state.borrow_mut();
         assert!(s.ready(l) && !s.in_profile(l));
-        assert_eq!(l.standard(), h as u32);
+        assert!(l.standard() == h as u32 || (l == English && h as u32 == MIXED_US && s.mixed_us));
         if self.busy {
             return Err("busy".into());
         }
         s.loaded.retain(|&v| v != h);
         Ok(())
     }
+}
+#[test]
+fn switch_refusal_defers_removal() {
+    let mut f = dirty();
+    f.refuse = true;
+    assert!(fix(&f).is_err());
+    assert!(f.state.borrow().in_profile(English));
+    assert!(f.state.borrow().has(English.standard()));
+    assert_eq!(f.switches.borrow()[0], (0x04090409, 0xf0c00409));
+}
+#[test]
+fn session_switch_before_unload() {
+    let f = clean();
+    f.state.borrow_mut().loaded.push(0x04190419);
+    fix(&f).unwrap();
+    assert_eq!(&*f.switches.borrow(), &[(0x04190419, 0xf0c10419)]);
+}
+#[test]
+fn mixed_us_switches_to_english_before_removal() {
+    let f = clean();
+    f.state.borrow_mut().loaded.push(MIXED_US as usize);
+    f.state.borrow_mut().mixed_us = true;
+    assert_eq!(indicator(&f.state.borrow(), false), 3);
+    let after = fix(&f).unwrap();
+    assert!(after.only_birman());
+    assert_eq!(&*f.switches.borrow(), &[(MIXED_US, 0xf0c00409)]);
+}
+#[test]
+fn unknown_third_never_shows_green() {
+    let f = clean();
+    f.state.borrow_mut().loaded.push(0x04090419);
+    assert_eq!(indicator(&f.state.borrow(), false), 4);
+    assert!(fix(&f).unwrap().has(MIXED_US));
+}
+#[test]
+fn preserve_explicit_mixed_profile() {
+    let f = clean();
+    {
+        let mut s = f.state.borrow_mut();
+        s.loaded.push(MIXED_US as usize);
+        s.mixed_us = true;
+        s.saved[1].1.push(MIXED_TIP.into());
+    }
+    assert!(fix(&f).unwrap().has(MIXED_US));
 }
 fn clean() -> Fake {
     let mut s = Snapshot::default();

@@ -7,6 +7,8 @@ pub enum Language {
     Russian,
 }
 use Language::*;
+pub const MIXED_US: u32 = 0x04090419;
+pub const MIXED_TIP: &str = "0419:00000409";
 pub const LANGS: [Language; 2] = [English, Russian];
 
 impl Language {
@@ -57,6 +59,7 @@ impl Language {
 
 #[derive(Default, Debug, Clone)]
 pub struct Snapshot {
+    pub mixed_us: bool,
     pub saved: Vec<(String, Vec<String>)>,
     pub enabled: Vec<String>,
     pub loaded: Vec<usize>,
@@ -78,13 +81,36 @@ impl Snapshot {
                 !tips.contains(&l.bad_tip()) || (l.accepts(tag) && tips.contains(&tip))
             })
     }
+    pub fn target(&self, l: Language) -> Result<usize> {
+        let id = self.replacements[l as usize].ok_or("Нет замены")?;
+        self.loaded
+            .iter()
+            .copied()
+            .find(|&h| h as u32 == id)
+            .ok_or_else(|| "Раскладка Бирмана не загружена".into())
+    }
     pub fn in_profile(&self, l: Language) -> bool {
         self.saved
             .iter()
             .any(|(_, tips)| tips.contains(&l.bad_tip()))
     }
+    fn removable_mixed(&self) -> bool {
+        self.mixed_us
+            && self.has(MIXED_US)
+            && !self.enabled.iter().any(|t| t == MIXED_TIP)
+            && !self
+                .saved
+                .iter()
+                .any(|(_, tips)| tips.iter().any(|t| t == MIXED_TIP))
+    }
+    pub fn only_birman(&self) -> bool {
+        self.loaded.len() == 2 && LANGS.into_iter().all(|l| self.ready(l) && !self.extra(l))
+    }
     pub fn extra(&self, l: Language) -> bool {
-        self.in_profile(l) || self.enabled.contains(&l.bad_tip()) || self.has(l.standard())
+        self.in_profile(l)
+            || self.enabled.contains(&l.bad_tip())
+            || self.has(l.standard())
+            || (l == English && self.removable_mixed())
     }
     pub fn needs_fix(&self) -> bool {
         LANGS.into_iter().any(|l| self.ready(l) && self.extra(l))
@@ -129,6 +155,7 @@ impl Snapshot {
 }
 pub trait System {
     fn read(&self) -> Result<Snapshot>;
+    fn prepare(&self, bad: u32, target: usize) -> Result<()>;
     fn remove_tip(&self, lang: Language) -> Result<()>;
     fn unload(&self, lang: Language, handle: usize) -> Result<()>;
     fn settle(&self) {
@@ -146,6 +173,11 @@ pub fn fix(sys: &impl System) -> Result<Snapshot> {
             continue;
         }
         if s.in_profile(l) || s.enabled.contains(&l.bad_tip()) {
+            sys.prepare(l.standard(), s.target(l)?)?;
+            let active = sys.read()?;
+            if !active.ready(l) || active.target(l)? != s.target(l)? {
+                return Err("Замена изменилась во время переключения".into());
+            }
             sys.remove_tip(l)?;
             sys.settle();
             s = sys.read()?;
@@ -155,7 +187,30 @@ pub fn fix(sys: &impl System) -> Result<Snapshot> {
             && !s.enabled.contains(&l.bad_tip())
             && let Some(&h) = s.loaded.iter().find(|h| **h as u32 == l.standard())
         {
-            sys.unload(l, h)?;
+            sys.prepare(l.standard(), s.target(l)?)?;
+            let active = sys.read()?;
+            if active.ready(l)
+                && active.target(l)? == s.target(l)?
+                && active.loaded.contains(&h)
+                && !active.in_profile(l)
+                && !active.enabled.contains(&l.bad_tip())
+            {
+                sys.unload(l, h)?;
+            }
+            sys.settle();
+        }
+    }
+    let mixed = sys.read()?;
+    if mixed.removable_mixed() && mixed.ready(English) {
+        let target = mixed.target(English)?;
+        sys.prepare(MIXED_US, target)?;
+        let active = sys.read()?;
+        if active.removable_mixed()
+            && active.ready(English)
+            && active.target(English)? == target
+            && let Some(&h) = active.loaded.iter().find(|&&h| h as u32 == MIXED_US)
+        {
+            sys.unload(English, h)?;
             sys.settle();
         }
     }
