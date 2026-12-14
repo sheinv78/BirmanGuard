@@ -1,0 +1,420 @@
+use crate::{
+    Result, install,
+    monitor::{self, Command, Report},
+    wide,
+};
+use std::{
+    io,
+    ptr::{null, null_mut},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+const CLASS: *const u16 = w!("BirmanGuard.Status.1");
+const TRAY: u32 = WM_APP + 12;
+const STOP: u32 = WM_APP + 13;
+const OPEN: u32 = WM_APP + 14;
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static TX: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
+thread_local! {
+    static LAST:std::cell::RefCell<Option<Report>>=const{std::cell::RefCell::new(None)};
+    static WARNED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};static ADDED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+pub fn confirm(s: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(s).as_ptr(),
+            w!("BirmanGuard"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+pub fn info(s: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(s).as_ptr(),
+            w!("BirmanGuard"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+pub fn error(s: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(s).as_ptr(),
+            w!("BirmanGuard"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+fn find() -> HWND {
+    unsafe { FindWindowW(CLASS, null()) }
+}
+pub fn running() -> bool {
+    !find().is_null()
+}
+pub fn stop() -> Result<()> {
+    let h = find();
+    if h.is_null() {
+        return Ok(());
+    }
+    unsafe {
+        PostMessageW(h, STOP, 0, 0);
+    }
+    for _ in 0..70 {
+        thread::sleep(Duration::from_millis(100));
+        if !running() {
+            return Ok(());
+        }
+    }
+    Err("Не удалось остановить BirmanGuard".into())
+}
+fn icon(id: u16) -> HICON {
+    unsafe { LoadIconW(GetModuleHandleW(null()), id as usize as *const u16) }
+}
+fn copy<const N: usize>(buf: &mut [u16; N], s: &str) {
+    for (d, c) in buf.iter_mut().take(N - 1).zip(s.encode_utf16()) {
+        *d = c;
+    }
+}
+fn tray(h: HWND, r: &Report, balloon: bool) -> bool {
+    let mut d = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: h,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: icon(r.color),
+        ..Default::default()
+    };
+    copy(&mut d.szTip, &format!("BirmanGuard · {}", r.tip));
+    if balloon {
+        d.uFlags |= NIF_INFO;
+        d.dwInfoFlags = NIIF_WARNING;
+        copy(
+            &mut d.szInfoTitle,
+            "BirmanGuard · Осталась стандартная раскладка",
+        );
+        copy(&mut d.szInfo, &r.detail);
+    }
+    let ok = unsafe { Shell_NotifyIconW(if ADDED.get() { NIM_MODIFY } else { NIM_ADD }, &d) != 0 };
+    ADDED.set(ok);
+    ok
+}
+fn refresh(h: HWND) {
+    let Some(report) = monitor::REPORT.lock().unwrap().clone() else {
+        return;
+    };
+    let old = LAST.with_borrow(Clone::clone);
+    if old.as_ref() == Some(&report) && ADDED.get() {
+        return;
+    }
+    if report.color != 3 {
+        WARNED.set(false);
+    }
+    let warn = report.notify && !WARNED.get();
+    if tray(h, &report, warn) {
+        if warn {
+            WARNED.set(true);
+        }
+        LAST.with_borrow_mut(|p| *p = Some(report.clone()));
+    }
+    unsafe {
+        for (id, text) in [
+            (21, &report.title),
+            (22, &report.rows),
+            (23, &report.detail),
+        ] {
+            SetWindowTextW(GetDlgItem(h, id), wide(text).as_ptr());
+        }
+        SendMessageW(
+            h,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            icon(report.color) as isize,
+        );
+    }
+}
+fn pause_label() -> &'static str {
+    if PAUSED.load(Relaxed) {
+        "Продолжить"
+    } else {
+        "Пауза"
+    }
+}
+fn action(h: HWND, id: usize) {
+    let send = |cmd| {
+        if let Some(tx) = TX.get() {
+            let _ = tx.send(cmd);
+        }
+    };
+    unsafe {
+        match id {
+            1 => {
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+            }
+            12 => send(Command::Check),
+            3 => {
+                send(Command::Pause(!PAUSED.fetch_xor(true, Relaxed)));
+                SetWindowTextW(GetDlgItem(h, 3), wide(pause_label()).as_ptr());
+            }
+            2 | 4 => {
+                ShowWindow(h, SW_HIDE);
+            }
+            5 => {
+                PostMessageW(h, STOP, 0, 0);
+            }
+            6 => {
+                if let Ok(p) = install::root() {
+                    let _ = std::process::Command::new(
+                        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default())
+                            .join("explorer.exe"),
+                    )
+                    .arg(p)
+                    .spawn();
+                }
+            }
+            _ => (),
+        }
+    }
+}
+fn menu(h: HWND) {
+    unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return;
+        }
+        for (id, s) in [
+            (1, "Открыть BirmanGuard"),
+            (12, "Проверить сейчас"),
+            (3, pause_label()),
+            (6, "Папка журнала"),
+            (0, ""),
+            (5, "Выход"),
+        ] {
+            AppendMenuW(
+                m,
+                if id == 0 { MF_SEPARATOR } else { MF_STRING },
+                id,
+                wide(s).as_ptr(),
+            );
+        }
+        let mut p = POINT::default();
+        GetCursorPos(&mut p);
+        SetForegroundWindow(h);
+        let id = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD, p.x, p.y, 0, h, null());
+        DestroyMenu(m);
+        PostMessageW(h, WM_NULL, 0, 0);
+        action(h, id as usize);
+    }
+}
+unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => action(h, a & 0xffff),
+            WM_TIMER => refresh(h),
+            OPEN => action(h, 1),
+            WM_CLOSE => action(h, 4),
+            WM_SIZE if a == SIZE_MINIMIZED as usize => action(h, 4),
+            TRAY => match b as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => action(h, 1),
+                WM_RBUTTONUP => menu(h),
+                _ => (),
+            },
+            STOP => {
+                PostQuitMessage(0);
+            }
+            WM_DESTROY => {
+                let d = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: h,
+                    uID: 1,
+                    ..Default::default()
+                };
+                Shell_NotifyIconW(NIM_DELETE, &d);
+                PostQuitMessage(0);
+            }
+            m if m != 0 && m == TASKBAR.load(Relaxed) => {
+                ADDED.set(false);
+                refresh(h);
+            }
+            _ => return DefWindowProcW(h, msg, a, b),
+        }
+    }
+    0
+}
+pub fn run(show: bool) -> Result<()> {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let path = install::root()?;
+    std::fs::create_dir_all(&path)?;
+    unsafe {
+        // Retained for the lifetime of this UI process, scoped to the login session.
+        let lock = CreateMutexW(null(), 0, w!("Local\\BirmanGuard.Tray.1"));
+        if lock.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for _ in 0..30 {
+                let prev = find();
+                if !prev.is_null() {
+                    if show {
+                        PostMessageW(prev, OPEN, 0, 0);
+                    }
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            return Err("Экземпляр BirmanGuard не отвечает".into());
+        }
+        let instance = GetModuleHandleW(null());
+        TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+            hIcon: icon(1),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 478,
+            bottom: 242,
+        };
+        AdjustWindowRect(&mut rect, style, 0);
+        let h = CreateWindowExW(
+            0,
+            CLASS,
+            w!("BirmanGuard"),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if h.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let font = |size, weight| {
+            CreateFontW(
+                size,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        let normal = font(-16, 400);
+        let heading = font(-22, 600);
+        for (id, label, x, y, width, height) in [
+            (21, "Проверяю раскладки…", 22, 16, 438, 34),
+            (22, "", 23, 60, 436, 49),
+            (23, "", 23, 119, 430, 61),
+            (12, "Проверить сейчас", 22, 187, 175, 36),
+            (3, "Пауза", 207, 187, 115, 36),
+            (4, "В трей", 332, 187, 123, 36),
+        ] {
+            let button = id < 20;
+            let child = CreateWindowExW(
+                0,
+                if button { w!("BUTTON") } else { w!("STATIC") },
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | if button { WS_TABSTOP } else { 0 },
+                x,
+                y,
+                width,
+                height,
+                h,
+                id as HMENU,
+                instance,
+                null(),
+            );
+            if child.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            SendMessageW(
+                child,
+                WM_SETFONT,
+                if id == 21 { heading } else { normal } as usize,
+                1,
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        TX.set(tx).map_err(|_| "Повторный запуск")?;
+        let worker = thread::spawn(move || monitor::run(rx, &path.join("events.log")));
+        let added = tray(
+            h,
+            &Report {
+                color: 4,
+                tip: "Проверяю раскладки".into(),
+                ..Default::default()
+            },
+            false,
+        );
+        if show || !added {
+            ShowWindow(h, SW_SHOW);
+        }
+        if SetTimer(h, 1, 180, None) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(h, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = TX.get().unwrap().send(Command::Stop);
+        let _ = worker.join();
+        DestroyWindow(h);
+        DeleteObject(normal);
+        DeleteObject(heading);
+        CloseHandle(lock);
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_icons_exist() {
+    for id in 1..=4 {
+        assert!(!icon(id).is_null(), "Missing icon {id}");
+    }
+}

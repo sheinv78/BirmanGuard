@@ -1,7 +1,5 @@
-*.log
-*.log.old
-running-*.txt
-*.lnk
-.vscode/
+/target/
+/dist/
 .idea/
-dist/
+.vs/
+*.pdb
