@@ -5,6 +5,7 @@ mod monitor;
 mod native;
 mod setup;
 mod ui;
+mod update;
 mod watch;
 use layouts::System;
 use std::env;
@@ -32,13 +33,14 @@ fn run(mode: &str) -> Result<()> {
         "--uninstall" => install::uninstall()?,
         "" if env::current_exe()? == install::exe()? => ui::run(true)?,
         "" => {
+            let mode = update::detect(&install::exe()?)?;
             let state = native::Windows::open()?.read()?;
-            if let Some(options) = setup::show(&state)? {
+            if let Some(options) = setup::show(&state, mode, install::options(mode)?)? {
                 let current = native::Windows::open()?.read()?;
                 if !setup::ready(&current) {
                     return Err("Раскладки изменились. Включите обе раскладки Бирмана и повторите установку.".into());
                 }
-                install::install(options)?;
+                install::install(mode, options)?;
             }
         }
         _ => return Err("Неизвестный параметр".into()),

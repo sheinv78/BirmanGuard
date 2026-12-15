@@ -1,4 +1,7 @@
-use crate::{Result, ui};
+use crate::{
+    Result, ui,
+    update::{self, Mode},
+};
 use std::{
     env,
     ffi::OsString,
@@ -98,21 +101,52 @@ fn shortcut(path: &Path, args: &str, target: &Path, create: bool) -> Result<()> 
     }
     Ok(())
 }
+pub fn options(mode: Mode) -> Result<Options> {
+    if mode == Mode::New {
+        return Ok(Options::default());
+    }
+    let target = exe()?;
+    let [_, _, desktop, startup] = links(Options::default())?;
+    let enabled = |link: Link| -> Result<bool> {
+        Ok(link.path.try_exists()? && shortcut(&link.path, link.args, &target, false).is_ok())
+    };
+    Ok(Options {
+        desktop: enabled(desktop)?,
+        startup: enabled(startup)?,
+    })
+}
+
 fn check(target: &Path, items: &[Link]) -> Result<()> {
     for link in items {
         if link.selected && link.path.try_exists()? {
             shortcut(&link.path, link.args, target, false)?;
         }
     }
-    if target.try_exists()? && fs::read(target)? != fs::read(env::current_exe()?)? {
-        return Err(
-            "В папке установки другой EXE. Сначала удалите прежнюю версию через меню «Пуск»."
-                .into(),
-        );
-    }
     Ok(())
 }
-pub fn install(options: Options) -> Result<()> {
+// Пока один установщик меняет ярлыки и файлы, другой не должен начинать откат.
+fn lock() -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::{
+        Win32::{Foundation::*, System::Threading::CreateMutexW},
+        core::w,
+    };
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, w!("Local\\BirmanGuard.Setup.1"));
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let lock = OwnedHandle::from_raw_handle(handle);
+        if exists {
+            return Err("Установка или удаление BirmanGuard уже выполняется.".into());
+        }
+        Ok(lock)
+    }
+}
+
+pub fn install(mode: Mode, options: Options) -> Result<()> {
+    let _lock = lock()?;
     if folder(&FOLDERID_Startup)?
         .join("Birman Layout Guard.lnk")
         .exists()
@@ -123,14 +157,14 @@ pub fn install(options: Options) -> Result<()> {
         );
     }
     let dst = exe()?;
+    update::verify(&dst, mode)?;
     let items = links(options)?;
     check(&dst, &items)?;
     fs::create_dir_all(root()?)?;
-    let new = !dst.try_exists()?;
     let mut added = vec![];
     let mut removed = vec![];
     let result = (|| -> Result<()> {
-        if new {
+        if mode == Mode::New {
             let mut output = fs::File::create_new(&dst)?;
             added.push(dst.clone());
             std::io::copy(&mut fs::File::open(env::current_exe()?)?, &mut output)?;
@@ -159,6 +193,10 @@ pub fn install(options: Options) -> Result<()> {
             added.push(path.clone());
             shortcut(path, args, &dst, false)?;
         }
+        if matches!(mode, Mode::Upgrade(_)) {
+            return update::upgrade(&dst, mode);
+        }
+        update::verify(&dst, Mode::Current)?;
         Command::new(&dst).arg("--start").spawn()?;
         Ok(())
     })();
@@ -176,6 +214,7 @@ pub fn install(options: Options) -> Result<()> {
 }
 pub fn uninstall() -> Result<()> {
     let dst = exe()?;
+    update::verify(&dst, Mode::Current)?;
     let items = links(Options {
         desktop: false,
         startup: false,
@@ -186,6 +225,8 @@ pub fn uninstall() -> Result<()> {
     ) {
         return Ok(());
     }
+    let _lock = lock()?;
+    update::verify(&dst, Mode::Current)?;
     ui::stop()?;
     for link in items {
         if link.path.try_exists()? && shortcut(&link.path, link.args, &dst, false).is_ok() {

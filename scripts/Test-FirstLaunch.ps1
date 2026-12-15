@@ -1,5 +1,5 @@
 ﻿# Запускать в чистой Windows Sandbox после подключения обеих раскладок Бирмана.
-param([Parameter(Mandatory)][string]$Installer)
+param([Parameter(Mandatory)][string]$Installer, [string]$UpgradeFrom)
 $ErrorActionPreference = 'Stop'
 $installed = Join-Path $env:LOCALAPPDATA 'BirmanGuard\BirmanGuard.exe'
 if ($env:USERNAME -ne 'WDAGUtilityAccount' -or (Test-Path -LiteralPath $installed)) {
@@ -106,25 +106,40 @@ function Assert-Shortcut([string]$Path, [string]$Arguments, [bool]$Expected) {
     }
 }
 
-function Start-Setup {
+function Start-Setup([string]$Previous) {
+    $exists = Test-Path -LiteralPath $installed
+    $title = 'Установка BirmanGuard'
+    $button = 'Установить'
+    if ($Previous) {
+        $title = 'Обновление BirmanGuard'
+        $button = 'Обновить'
+    } elseif ($exists) {
+        $title = 'Настройка BirmanGuard'
+        $button = 'Применить'
+    }
     $script:setup = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $Installer).Path)
     Assert-Eventually 'installer dialog' {
-        $script:dialog = [GuardWindow]::FindWindow('#32770', 'Установка BirmanGuard')
+        $script:dialog = [GuardWindow]::FindWindow('#32770', $title)
         [GuardWindow]::Owner($dialog) -eq $setup.Id -and [GuardWindow]::IsWindowVisible($dialog)
     } 15
     if (![GuardWindow]::IsWindowVisible([GuardWindow]::GetDlgItem($dialog, 101)) -or
         [GuardWindow]::Text($dialog, 102) -notlike 'Бирман активен*' -or
         [GuardWindow]::Text($dialog, 103) -notlike 'Бирман активен*' -or
         ![GuardWindow]::IsWindowEnabled([GuardWindow]::GetDlgItem($dialog, 1)) -or
-        ![GuardWindow]::Checked($dialog, 105) -or ![GuardWindow]::Checked($dialog, 106)) {
+        [GuardWindow]::Text($dialog, 1) -ne $button -or
+        [GuardWindow]::Checked($dialog, 105) -ne (!$exists -or (Test-Path -LiteralPath $desktopLink)) -or
+        [GuardWindow]::Checked($dialog, 106) -ne (!$exists -or (Test-Path -LiteralPath $startupLink))) {
         throw 'Unexpected initial state of the installer'
+    }
+    if ($Previous -and [GuardWindow]::Text($dialog, 108) -notlike "Версия $Previous → *") {
+        throw 'Unexpected version in upgrade dialog'
     }
 }
 
-function Test-Setup([bool]$Desktop, [bool]$Startup) {
-    Start-Setup
-    if (!$Desktop) { [GuardWindow]::Click($dialog, 105) }
-    if (!$Startup) { [GuardWindow]::Click($dialog, 106) }
+function Test-Setup([bool]$Desktop, [bool]$Startup, [string]$Previous) {
+    Start-Setup $Previous
+    if ($Desktop -ne [GuardWindow]::Checked($dialog, 105)) { [GuardWindow]::Click($dialog, 105) }
+    if ($Startup -ne [GuardWindow]::Checked($dialog, 106)) { [GuardWindow]::Click($dialog, 106) }
     Assert-Eventually "desktop=$Desktop startup=$Startup" {
         [GuardWindow]::Checked($dialog, 105) -eq $Desktop -and [GuardWindow]::Checked($dialog, 106) -eq $Startup
     }
@@ -138,6 +153,48 @@ function Test-Setup([bool]$Desktop, [bool]$Startup) {
     Assert-Shortcut $desktopLink '--start' $Desktop
     Assert-Shortcut $startupLink '--watch' $Startup
     Test-StatusWindow "desktop=$Desktop startup=$Startup"
+}
+
+if ($UpgradeFrom) {
+    $hash = (Get-FileHash -LiteralPath $UpgradeFrom).Hash
+    $version = switch ($hash) {
+        '9C7DB01BB3AE5B455CA14E0B7E697DC206263F96391230F696FF530FF60CCD92' { '0.1.0' }
+        '6316CB01BCB6779DC47146BB5880A66E8103C6B37005064720E4379E16A19365' { '0.1.1' }
+        '1F96021594F8209563B4DE00C1D9B2BF64A4579B461D1774562B6538321574D5' { '0.2.0' }
+        default { throw 'Expected a released installer from GitHub' }
+    }
+    $previous = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $UpgradeFrom).Path)
+    $title = if ($version -eq '0.2.0') { 'Установка BirmanGuard' } else { 'BirmanGuard' }
+    Assert-Eventually "setup $version" {
+        $script:dialog = [GuardWindow]::FindWindow('#32770', $title)
+        [GuardWindow]::Owner($dialog) -eq $previous.Id -and [GuardWindow]::IsWindowVisible($dialog)
+    } 15
+    if ($version -eq '0.2.0') {
+        [GuardWindow]::Click($dialog, 106)
+        Assert-Eventually 'disable startup' { ![GuardWindow]::Checked($dialog, 106) }
+        [GuardWindow]::Click($dialog, 1)
+    } else {
+        [GuardWindow]::Click($dialog, 6)
+    }
+    Assert-Eventually 'previous installer exit' { $previous.HasExited -and $previous.ExitCode -eq 0 } 15
+    $log = Join-Path (Split-Path -Parent $installed) 'events.log'
+    Assert-Eventually 'previous application running' {
+        $script:window = [GuardWindow]::FindWindow('BirmanGuard.Status.1', 'BirmanGuard')
+        [GuardWindow]::IsWindowVisible($window) -and (Test-Path -LiteralPath $log)
+    } 15
+    $old = Get-Process -Id ([GuardWindow]::Owner($window))
+    $null = $old.Handle
+    $original = [IO.File]::ReadAllText($log)
+    if (!$original -or $old.Path -ne $installed) { throw 'Missing previous application or log' }
+    Start-Setup $version
+    [GuardWindow]::Click($dialog, 2)
+    Assert-Eventually 'cancel upgrade' { $setup.HasExited -and $setup.ExitCode -eq 0 }
+    if ($old.HasExited -or (Get-FileHash $installed).Hash -ne $hash) { throw 'Cancellation changed the existing installation' }
+    Test-Setup $true ($version -ne '0.2.0') $version
+    if (!$old.HasExited -or ![IO.File]::ReadAllText($log).StartsWith($original)) { throw 'Old process still running or log lost' }
+    if (Get-ChildItem (Split-Path -Parent $installed) -Filter 'update-*') { throw 'Temporary update files left behind' }
+    Write-Output "PASS upgrade from $version, preserved settings and log"
+    return
 }
 
 Start-Setup

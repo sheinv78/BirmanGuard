@@ -2,6 +2,7 @@ use crate::{
     Result,
     install::{self, Options},
     layouts::{LANGS, Language, Snapshot},
+    update::Mode,
     wide,
 };
 use std::{cell::Cell, io, ptr::null_mut};
@@ -114,6 +115,8 @@ fn status(state: &Snapshot, language: Language) -> &'static str {
 
 struct Dialog<'a> {
     state: &'a Snapshot,
+    mode: Mode,
+    defaults: Options,
     location: String,
     banner: Banner,
     selection: Cell<Option<Options>>,
@@ -122,13 +125,35 @@ struct Dialog<'a> {
 impl Dialog<'_> {
     fn init(&self, window: HWND) {
         let allowed = ready(self.state);
-        let description = if allowed {
-            "BirmanGuard добавит ярлыки в меню «Пуск» и сразу начнёт мониторинг. Если раскладка Бирмана активна, программа уберёт её стандартный дубль, даже если вы добавили его вручную."
-        } else {
-            "Для установки нужны обе типографские раскладки Ильи Бирмана. Установите и включите их в параметрах Windows, затем снова запустите установщик."
+        let version = env!("CARGO_PKG_VERSION");
+        let (title, button, label, description) = match self.mode {
+            Mode::New => (
+                "Установка BirmanGuard",
+                "Установить",
+                format!("Версия {version}"),
+                "BirmanGuard добавит ярлыки в меню «Пуск» и сразу начнёт мониторинг. Если раскладка Бирмана активна, программа уберёт её стандартный дубль, даже если вы добавили его вручную.",
+            ),
+            Mode::Upgrade(previous) => (
+                "Обновление BirmanGuard",
+                "Обновить",
+                format!("Версия {previous} → {version}"),
+                "Установщик закроет BirmanGuard и запустит новую версию. Журнал сохранится. Ниже показаны текущие настройки ярлыка и автозапуска. Их можно изменить.",
+            ),
+            Mode::Current => (
+                "Настройка BirmanGuard",
+                "Применить",
+                format!("Версия {version}"),
+                "Эта версия уже установлена. Выберите, нужен ли ярлык на рабочем столе и следует ли запускать BirmanGuard при входе в Windows.",
+            ),
         };
-        let defaults = Options::default();
+        let description = if allowed {
+            description
+        } else {
+            "Для работы нужны обе типографские раскладки Ильи Бирмана. Установите и включите их в параметрах Windows, затем снова запустите установщик."
+        };
+        let defaults = self.defaults;
         unsafe {
+            SetWindowTextW(window, wide(title).as_ptr());
             let icon = crate::ui::icon(1);
             SendMessageW(window, WM_SETICON, ICON_SMALL as usize, icon as isize);
             for (id, value) in [
@@ -136,7 +161,8 @@ impl Dialog<'_> {
                 (RUSSIAN, status(self.state, Language::Russian)),
                 (DESCRIPTION, description),
                 (LOCATION, &self.location),
-                (VERSION, concat!("Версия ", env!("CARGO_PKG_VERSION"))),
+                (VERSION, &label),
+                (IDOK, button),
             ] {
                 SetDlgItemTextW(window, id, wide(value).as_ptr());
             }
@@ -211,9 +237,11 @@ unsafe extern "system" fn dialog_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     1
 }
 
-pub fn show(state: &Snapshot) -> Result<Option<Options>> {
+pub fn show(state: &Snapshot, mode: Mode, defaults: Options) -> Result<Option<Options>> {
     let dialog = Dialog {
         state,
+        mode,
+        defaults,
         location: format!("Папка установки   {}", install::root()?.display()),
         banner: Banner::load()?,
         selection: Cell::new(None),

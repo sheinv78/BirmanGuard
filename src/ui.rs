@@ -80,21 +80,53 @@ fn find() -> HWND {
 pub fn running() -> bool {
     !find().is_null()
 }
-pub fn stop() -> Result<()> {
+pub fn stop() -> Result<Option<bool>> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::System::Threading::*;
+
     let h = find();
     if h.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     unsafe {
-        PostMessageW(h, STOP, 0, 0);
-    }
-    for _ in 0..70 {
-        thread::sleep(Duration::from_millis(100));
-        if !running() {
-            return Ok(());
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let process = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if process.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            path.as_mut_ptr(),
+            &mut len,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        if std::ffi::OsString::from_wide(&path[..len as usize]) != install::exe()? {
+            return Err("BirmanGuard запущен из другой папки. Закройте его через меню трея и повторите попытку.".into());
+        }
+        // Окно исчезает раньше, чем Windows освобождает EXE и блокировку экземпляра.
+        let visible = IsWindowVisible(h) != 0;
+        if PostMessageW(h, STOP, 0, 0) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if WaitForSingleObject(process.as_raw_handle(), 7000) == WAIT_OBJECT_0 {
+            return Ok(Some(visible));
         }
     }
-    Err("Не удалось остановить BirmanGuard".into())
+    Err("Не удалось остановить BirmanGuard. Закройте программу через меню трея и повторите попытку.".into())
 }
 pub(crate) fn icon(id: u16) -> HICON {
     unsafe { LoadIconW(GetModuleHandleW(null()), id as usize as *const u16) }
