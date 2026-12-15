@@ -44,6 +44,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/setup.rc");
     println!("cargo:rerun-if-env-changed=RC");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Лицензии входят в EXE и остаются с программой при копировании одного файла.
+    for file in ["LICENSE", "THIRD_PARTY_NOTICES.txt"] {
+        println!("cargo:rerun-if-changed={file}");
+        fs::copy(file, out.join(file)).unwrap();
+    }
     let mut rc_text = String::new();
     for (i, color) in [
         [141, 77, 35, 255],

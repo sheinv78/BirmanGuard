@@ -3,6 +3,7 @@ name = "birman-guard"
 version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
+license = "MIT"
 publish = false
 
 [[bin]]
