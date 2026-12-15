@@ -3,6 +3,7 @@ mod install;
 mod layouts;
 mod monitor;
 mod native;
+mod setup;
 mod ui;
 mod watch;
 use layouts::System;
@@ -32,19 +33,12 @@ fn run(mode: &str) -> Result<()> {
         "" if env::current_exe()? == install::exe()? => ui::run(true)?,
         "" => {
             let state = native::Windows::open()?.read()?;
-            if !layouts::LANGS.iter().all(|l| state.ready(*l)) {
-                return Err(format!(
-                    "{}\n\nСначала установите и включите обе типографские раскладки Ильи Бирмана.",
-                    state.summary()
-                )
-                .into());
-            }
-            if ui::confirm(&format!(
-                "Установить BirmanGuard для текущего пользователя?\n\n{}\n\nПрограмма автоматически убирает стандартные US и русскую при активных заменах, даже если вы добавили их сами.\n\nБудут созданы ярлыки на рабочем столе, в «Пуск» и в автозагрузке. Мониторинг запустится сразу.\n\n{}",
-                state.summary(),
-                install::root()?.display()
-            )) {
-                install::install()?;
+            if let Some(options) = setup::show(&state)? {
+                let current = native::Windows::open()?.read()?;
+                if !setup::ready(&current) {
+                    return Err("Раскладки изменились. Включите обе раскладки Бирмана и повторите установку.".into());
+                }
+                install::install(options)?;
             }
         }
         _ => return Err("Неизвестный параметр".into()),

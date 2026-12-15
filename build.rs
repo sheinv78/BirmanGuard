@@ -1,6 +1,6 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
-// Create a multiresolution keyboard key with gold quotation marks for Explorer and the tray.
+// Значок клавиши с золотыми кавычками для Проводника и трея в нескольких размерах.
 fn icon(color: [u8; 4]) -> Vec<u8> {
     let mut bytes = vec![0, 0, 1, 0, 4, 0];
     let mut images = Vec::new();
@@ -41,6 +41,7 @@ fn icon(color: [u8; 4]) -> Vec<u8> {
 }
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/setup.rc");
     println!("cargo:rerun-if-env-changed=RC");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut rc_text = String::new();
@@ -56,6 +57,7 @@ fn main() {
         fs::write(out.join(format!("guard{i}.ico")), icon(color)).unwrap();
         rc_text.push_str(&format!("{} ICON \"guard{i}.ico\"\n", i + 1));
     }
+    rc_text.push_str(include_str!("src/setup.rc"));
     fs::write(out.join("guard.rc"), rc_text).unwrap();
     let rc = env::var_os("RC")
         .map(PathBuf::from)
@@ -70,10 +72,21 @@ fn main() {
                 .max()
         })
         .unwrap_or_else(|| "rc.exe".into());
+    let mut compiler = Command::new(&rc);
+    // При сборке вне консоли Visual Studio пути к заголовкам SDK могут отсутствовать.
+    if let Some(bin) = rc.parent().and_then(|p| p.parent())
+        && let Some(version) = bin.file_name()
+        && let Some(sdk) = bin.ancestors().nth(2)
+    {
+        let include = sdk.join("Include").join(version);
+        for dir in ["um", "shared"] {
+            compiler.arg("/i").arg(include.join(dir));
+        }
+    }
     assert!(
-        Command::new(rc)
+        compiler
             .current_dir(&out)
-            .args(["/nologo", "/fo", "guard.res", "guard.rc"])
+            .args(["/nologo", "/c65001", "/fo", "guard.res", "guard.rc"])
             .status()
             .expect("Install the Windows SDK")
             .success()

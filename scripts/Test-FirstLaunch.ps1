@@ -18,7 +18,9 @@ public static class GuardWindow {
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
-    static extern IntPtr GetDlgItem(IntPtr window, int id);
+    public static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
@@ -34,6 +36,12 @@ public static class GuardWindow {
         if (SendMessageTimeout(GetDlgItem(window, id), 13, (IntPtr)512, text, 2, 2000, out result) == IntPtr.Zero)
             throw new TimeoutException("WM_GETTEXT failed on control " + id);
         return text.ToString();
+    }
+    public static bool Checked(IntPtr window, int id) {
+        IntPtr result;
+        if (SendMessageTimeout(GetDlgItem(window, id), 0xf0, IntPtr.Zero, null, 2, 2000, out result) == IntPtr.Zero)
+            throw new TimeoutException("BM_GETCHECK failed on control " + id);
+        return result.ToInt32() == 1;
     }
     public static void Post(IntPtr window, uint message) {
         if (window == IntPtr.Zero || !PostMessage(window, message, IntPtr.Zero, IntPtr.Zero))
@@ -83,17 +91,67 @@ function Test-StatusWindow([string]$Stage) {
     Assert-Eventually 'exit' { $app.HasExited -and $app.ExitCode -eq 0 }
 }
 
-$setup = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $Installer).Path)
-Assert-Eventually 'installer dialog' {
-    $script:dialog = [GuardWindow]::FindWindow('#32770', 'BirmanGuard')
-    [GuardWindow]::Owner($dialog) -eq $setup.Id -and [GuardWindow]::IsWindowVisible($dialog)
-} 15
-[GuardWindow]::Click($dialog, 6)
-Assert-Eventually 'installation' { $setup.HasExited -and $setup.ExitCode -eq 0 } 15
-if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $Installer).Hash) {
-    throw 'Installed file differs from installer'
+$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'BirmanGuard'
+$desktopLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'BirmanGuard.lnk'
+$startupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'BirmanGuard.lnk'
+$shell = New-Object -ComObject WScript.Shell
+
+function Assert-Shortcut([string]$Path, [string]$Arguments, [bool]$Expected) {
+    if ((Test-Path -LiteralPath $Path) -ne $Expected) { throw "Expected presence $Expected for $Path" }
+    if ($Expected) {
+        $link = $shell.CreateShortcut($Path)
+        if ($link.TargetPath -ne $installed -or $link.Arguments -ne $Arguments) {
+            throw "Unexpected target or arguments for $Path"
+        }
+    }
 }
-Test-StatusWindow 'first launch'
+
+function Start-Setup {
+    $script:setup = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $Installer).Path)
+    Assert-Eventually 'installer dialog' {
+        $script:dialog = [GuardWindow]::FindWindow('#32770', 'Установка BirmanGuard')
+        [GuardWindow]::Owner($dialog) -eq $setup.Id -and [GuardWindow]::IsWindowVisible($dialog)
+    } 15
+    if (![GuardWindow]::IsWindowVisible([GuardWindow]::GetDlgItem($dialog, 101)) -or
+        [GuardWindow]::Text($dialog, 102) -notlike 'Бирман активен*' -or
+        [GuardWindow]::Text($dialog, 103) -notlike 'Бирман активен*' -or
+        ![GuardWindow]::IsWindowEnabled([GuardWindow]::GetDlgItem($dialog, 1)) -or
+        ![GuardWindow]::Checked($dialog, 105) -or ![GuardWindow]::Checked($dialog, 106)) {
+        throw 'Unexpected initial state of the installer'
+    }
+}
+
+function Test-Setup([bool]$Desktop, [bool]$Startup) {
+    Start-Setup
+    if (!$Desktop) { [GuardWindow]::Click($dialog, 105) }
+    if (!$Startup) { [GuardWindow]::Click($dialog, 106) }
+    Assert-Eventually "desktop=$Desktop startup=$Startup" {
+        [GuardWindow]::Checked($dialog, 105) -eq $Desktop -and [GuardWindow]::Checked($dialog, 106) -eq $Startup
+    }
+    [GuardWindow]::Click($dialog, 1)
+    Assert-Eventually 'installation' { $setup.HasExited -and $setup.ExitCode -eq 0 } 15
+    if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $Installer).Hash) {
+        throw 'Installed file differs from installer'
+    }
+    Assert-Shortcut "$menu\BirmanGuard.lnk" '--start' $true
+    Assert-Shortcut "$menu\Удалить BirmanGuard.lnk" '--uninstall' $true
+    Assert-Shortcut $desktopLink '--start' $Desktop
+    Assert-Shortcut $startupLink '--watch' $Startup
+    Test-StatusWindow "desktop=$Desktop startup=$Startup"
+}
+
+Start-Setup
+[GuardWindow]::Click($dialog, 2)
+Assert-Eventually 'cancel' { $setup.HasExited -and $setup.ExitCode -eq 0 }
+foreach ($path in @($installed, $menu, $desktopLink, $startupLink)) {
+    if (Test-Path -LiteralPath $path) { throw "Unexpected file after cancellation at $path" }
+}
+
+Test-Setup $true $true
+Test-Setup $false $false
+Test-Setup $true $false
+Test-Setup $false $true
+Test-Setup $true $true
 $null = [Diagnostics.Process]::Start($installed, '--start')
 Test-StatusWindow 'restart'
 

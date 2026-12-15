@@ -1,0 +1,21 @@
+#include <winres.h>
+
+100 DIALOGEX 0, 0, 304, 313
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Установка BirmanGuard"
+FONT 9, "Segoe UI"
+BEGIN
+    CONTROL "BirmanGuard", 101, "Static", SS_OWNERDRAW, 0, 0, 304, 121
+    LTEXT "Английская", -1, 15, 133, 72, 11
+    LTEXT "", 102, 89, 133, 202, 11
+    LTEXT "Русская", -1, 15, 149, 72, 11
+    LTEXT "", 103, 89, 149, 202, 11
+    LTEXT "", 104, 15, 170, 274, 33
+    AUTOCHECKBOX "Создать ярлык на рабочем столе", 105, 15, 210, 270, 12, WS_TABSTOP
+    AUTOCHECKBOX "Запускать при входе в Windows", 106, 15, 228, 270, 12, WS_TABSTOP
+    LTEXT "", 107, 15, 250, 274, 13, SS_PATHELLIPSIS | SS_NOPREFIX
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 0, 273, 304, 1
+    LTEXT "", 108, 15, 289, 105, 11
+    DEFPUSHBUTTON "Установить", IDOK, 140, 283, 76, 20
+    PUSHBUTTON "Отмена", IDCANCEL, 222, 283, 67, 20
+END

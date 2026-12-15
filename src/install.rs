@@ -26,19 +26,49 @@ pub fn root() -> Result<PathBuf> {
 pub fn exe() -> Result<PathBuf> {
     Ok(root()?.join("BirmanGuard.exe"))
 }
-fn links() -> Result<Vec<(PathBuf, &'static str)>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub desktop: bool,
+    pub startup: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            startup: true,
+        }
+    }
+}
+
+struct Link {
+    path: PathBuf,
+    args: &'static str,
+    selected: bool,
+}
+
+fn links(options: Options) -> Result<[Link; 4]> {
     let menu = folder(&FOLDERID_Programs)?.join("BirmanGuard");
-    Ok(vec![
-        (
-            folder(&FOLDERID_Desktop)?.join("BirmanGuard.lnk"),
-            "--start",
-        ),
-        (menu.join("BirmanGuard.lnk"), "--start"),
-        (menu.join("Удалить BirmanGuard.lnk"), "--uninstall"),
-        (
-            folder(&FOLDERID_Startup)?.join("BirmanGuard.lnk"),
-            "--watch",
-        ),
+    Ok([
+        Link {
+            path: menu.join("BirmanGuard.lnk"),
+            args: "--start",
+            selected: true,
+        },
+        Link {
+            path: menu.join("Удалить BirmanGuard.lnk"),
+            args: "--uninstall",
+            selected: true,
+        },
+        Link {
+            path: folder(&FOLDERID_Desktop)?.join("BirmanGuard.lnk"),
+            args: "--start",
+            selected: options.desktop,
+        },
+        Link {
+            path: folder(&FOLDERID_Startup)?.join("BirmanGuard.lnk"),
+            args: "--watch",
+            selected: options.startup,
+        },
     ])
 }
 fn shortcut(path: &Path, args: &str, target: &Path, create: bool) -> Result<()> {
@@ -68,10 +98,10 @@ fn shortcut(path: &Path, args: &str, target: &Path, create: bool) -> Result<()> 
     }
     Ok(())
 }
-fn check(target: &Path, items: &[(PathBuf, &str)]) -> Result<()> {
-    for (path, args) in items {
-        if path.try_exists()? {
-            shortcut(path, args, target, false)?;
+fn check(target: &Path, items: &[Link]) -> Result<()> {
+    for link in items {
+        if link.selected && link.path.try_exists()? {
+            shortcut(&link.path, link.args, target, false)?;
         }
     }
     if target.try_exists()? && fs::read(target)? != fs::read(env::current_exe()?)? {
@@ -82,7 +112,7 @@ fn check(target: &Path, items: &[(PathBuf, &str)]) -> Result<()> {
     }
     Ok(())
 }
-pub fn install() -> Result<()> {
+pub fn install(options: Options) -> Result<()> {
     if folder(&FOLDERID_Startup)?
         .join("Birman Layout Guard.lnk")
         .exists()
@@ -93,11 +123,12 @@ pub fn install() -> Result<()> {
         );
     }
     let dst = exe()?;
-    let items = links()?;
+    let items = links(options)?;
     check(&dst, &items)?;
     fs::create_dir_all(root()?)?;
     let new = !dst.try_exists()?;
     let mut added = vec![];
+    let mut removed = vec![];
     let result = (|| -> Result<()> {
         if new {
             let mut output = fs::File::create_new(&dst)?;
@@ -105,7 +136,21 @@ pub fn install() -> Result<()> {
             std::io::copy(&mut fs::File::open(env::current_exe()?)?, &mut output)?;
             output.sync_all()?;
         }
-        for (path, args) in &items {
+        for Link {
+            path,
+            args,
+            selected,
+        } in &items
+        {
+            if !selected {
+                // При повторной установке снимаем только собственные ярлыки.
+                if path.try_exists()? && shortcut(path, args, &dst, false).is_ok() {
+                    let bytes = fs::read(path)?;
+                    fs::remove_file(path)?;
+                    removed.push((path, bytes));
+                }
+                continue;
+            }
             if path.try_exists()? {
                 continue;
             }
@@ -118,6 +163,11 @@ pub fn install() -> Result<()> {
         Ok(())
     })();
     if result.is_err() {
+        for (path, bytes) in removed {
+            if let Ok(mut file) = fs::File::create_new(path) {
+                let _ = std::io::Write::write_all(&mut file, &bytes);
+            }
+        }
         for p in added.into_iter().rev() {
             let _ = fs::remove_file(p);
         }
@@ -126,7 +176,10 @@ pub fn install() -> Result<()> {
 }
 pub fn uninstall() -> Result<()> {
     let dst = exe()?;
-    let items = links()?;
+    let items = links(Options {
+        desktop: false,
+        startup: false,
+    })?;
     check(&dst, &items)?;
     if !ui::confirm(
         "Остановить BirmanGuard и удалить программу и ярлыки?\n\nРаскладки останутся без изменений. Журнал сохранится.",
@@ -134,15 +187,15 @@ pub fn uninstall() -> Result<()> {
         return Ok(());
     }
     ui::stop()?;
-    for (p, _) in items {
-        if p.try_exists()? {
-            fs::remove_file(p)?;
+    for link in items {
+        if link.path.try_exists()? && shortcut(&link.path, link.args, &dst, false).is_ok() {
+            fs::remove_file(link.path)?;
         }
     }
     let _ = fs::remove_dir(folder(&FOLDERID_Programs)?.join("BirmanGuard"));
     if dst.try_exists()? {
         if env::current_exe()? == dst {
-            // An executing image is locked until this process exits.
+            // Windows держит запущенный файл открытым до завершения процесса.
             let tmp = env::temp_dir().join(format!("BirmanGuard-{}.tmp", std::process::id()));
             if tmp.try_exists()? {
                 return Err("Временный файл занят".into());
@@ -154,6 +207,27 @@ pub fn uninstall() -> Result<()> {
         }
     }
     ui::info("BirmanGuard удалён.");
+    Ok(())
+}
+
+#[test]
+fn setup_options_only_affect_desktop_and_startup() -> Result<()> {
+    let defaults = Options::default();
+    assert!(defaults.desktop && defaults.startup);
+    for desktop in [false, true] {
+        for startup in [false, true] {
+            let items = links(Options { desktop, startup })?;
+            assert_eq!(
+                items.map(|link| (link.args, link.selected)),
+                [
+                    ("--start", true),
+                    ("--uninstall", true),
+                    ("--start", desktop),
+                    ("--watch", startup)
+                ]
+            );
+        }
+    }
     Ok(())
 }
 

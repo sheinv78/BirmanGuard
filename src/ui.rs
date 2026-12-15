@@ -96,7 +96,7 @@ pub fn stop() -> Result<()> {
     }
     Err("Не удалось остановить BirmanGuard".into())
 }
-fn icon(id: u16) -> HICON {
+pub(crate) fn icon(id: u16) -> HICON {
     unsafe { LoadIconW(GetModuleHandleW(null()), id as usize as *const u16) }
 }
 fn copy<const N: usize>(buf: &mut [u16; N], s: &str) {

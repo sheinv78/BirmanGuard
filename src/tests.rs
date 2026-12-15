@@ -2,6 +2,7 @@ use crate::{
     Result,
     layouts::{Language::*, *},
     monitor::indicator,
+    setup,
 };
 use std::cell::RefCell;
 
@@ -108,6 +109,16 @@ fn clean() -> Fake {
     Fake {
         state: s.into(),
         ..Fake::default()
+    }
+}
+#[test]
+fn setup_requires_both_replacements_but_accepts_duplicates() {
+    assert!(setup::ready(&clean().state.borrow()));
+    assert!(setup::ready(&dirty().state.borrow()));
+    for language in LANGS {
+        let mut state = clean().state.into_inner();
+        state.replacements[language as usize] = None;
+        assert!(!setup::ready(&state));
     }
 }
 fn dirty() -> Fake {
