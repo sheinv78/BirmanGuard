@@ -32,6 +32,9 @@ const CHECK_RESET: usize = 2;
 const CHECK_DONE: u32 = WM_APP + 16;
 const CHECK_LABEL: &str = "Проверить сейчас";
 const TRAY: u32 = WM_APP + 12;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+const EXIT_ID: usize = 5;
+const EXIT_LABEL: &str = "Выход";
 const STOP: u32 = WM_APP + 13;
 const OPEN: u32 = WM_APP + 14;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -141,7 +144,7 @@ fn tray(h: HWND, r: &Report, balloon: bool) -> bool {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: h,
         uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: TRAY,
         hIcon: icon(r.color),
         ..Default::default()
@@ -156,10 +159,16 @@ fn tray(h: HWND, r: &Report, balloon: bool) -> bool {
         );
         copy(&mut d.szInfo, &r.detail);
     }
-    let ok = unsafe { Shell_NotifyIconW(if ADDED.get() { NIM_MODIFY } else { NIM_ADD }, &d) != 0 };
+    let adding = !ADDED.get();
+    let ok = unsafe { Shell_NotifyIconW(if adding { NIM_ADD } else { NIM_MODIFY }, &d) != 0 };
     ADDED.set(ok);
     unsafe {
         if ok {
+            if adding {
+                // После каждого добавления, в том числе после перезапуска Проводника.
+                d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &d);
+            }
             KillTimer(h, TRAY_RETRY);
         } else {
             SetTimer(h, TRAY_RETRY, 3000, None);
@@ -243,10 +252,10 @@ fn action(h: HWND, id: usize) {
                 send(Command::Pause(!PAUSED.fetch_xor(true, Relaxed)));
                 SetWindowTextW(GetDlgItem(h, 3), wide(pause_label()).as_ptr());
             }
-            2 | 4 => {
+            2 => {
                 ShowWindow(h, SW_HIDE);
             }
-            5 => {
+            EXIT_ID => {
                 PostMessageW(h, STOP, 0, 0);
             }
             6 => {
@@ -275,7 +284,7 @@ fn menu(h: HWND) {
             (3, pause_label()),
             (6, "Папка журнала"),
             (0, ""),
-            (5, "Выход"),
+            (EXIT_ID, EXIT_LABEL),
         ] {
             AppendMenuW(
                 m,
@@ -287,10 +296,39 @@ fn menu(h: HWND) {
         let mut p = POINT::default();
         GetCursorPos(&mut p);
         SetForegroundWindow(h);
-        let id = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD, p.x, p.y, 0, h, null());
+        let id = TrackPopupMenu(
+            m,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            p.x,
+            p.y,
+            0,
+            h,
+            null(),
+        );
         DestroyMenu(m);
         PostMessageW(h, WM_NULL, 0, 0);
-        action(h, id as usize);
+        if id != 0 {
+            action(h, id as usize);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayAction {
+    Open,
+    Menu,
+}
+
+fn tray_action(data: LPARAM) -> Option<TrayAction> {
+    // В версии 4 старшее слово содержит идентификатор значка. Для одного щелчка
+    // приходят и события мыши, и уведомление о действии. Обрабатываем его один раз.
+    let legacy = data as u32 >> 16 == 0;
+    match data as u32 & 0xffff {
+        WM_CONTEXTMENU => Some(TrayAction::Menu),
+        NIN_SELECT | NIN_KEYSELECT => Some(TrayAction::Open),
+        WM_RBUTTONUP if legacy => Some(TrayAction::Menu),
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK if legacy => Some(TrayAction::Open),
+        _ => None,
     }
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
@@ -332,12 +370,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESU
                 return 1;
             }
             OPEN => action(h, 1),
-            WM_CLOSE => action(h, 4),
-            WM_SIZE if a == SIZE_MINIMIZED as usize => action(h, 4),
-            TRAY => match b as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => action(h, 1),
-                WM_RBUTTONUP => menu(h),
-                _ => (),
+            WM_CLOSE => action(h, 2),
+            WM_SIZE if a == SIZE_MINIMIZED as usize => action(h, 2),
+            TRAY => match tray_action(b) {
+                Some(TrayAction::Open) => action(h, 1),
+                Some(TrayAction::Menu) => menu(h),
+                None => (),
             },
             STOP => {
                 PostQuitMessage(0);
@@ -467,7 +505,7 @@ pub fn run(show: bool) -> Result<()> {
             (23, "", 23, 119, 430, 61),
             (12, CHECK_LABEL, 22, 187, 175, 36),
             (3, "Пауза", 207, 187, 115, 36),
-            (4, "В трей", 332, 187, 123, 36),
+            (EXIT_ID, EXIT_LABEL, 332, 187, 123, 36),
         ] {
             let button = id < 20;
             let child = CreateWindowExW(
@@ -534,6 +572,19 @@ pub fn run(show: bool) -> Result<()> {
         result?;
     }
     Ok(())
+}
+
+#[test]
+fn tray_handles_legacy_and_version_four_events_once() {
+    let packed = |event: u32| (1 << 16 | event) as LPARAM;
+    assert_eq!(tray_action(WM_RBUTTONUP as LPARAM), Some(TrayAction::Menu));
+    assert_eq!(tray_action(WM_LBUTTONUP as LPARAM), Some(TrayAction::Open));
+    assert_eq!(tray_action(packed(WM_RBUTTONUP)), None);
+    assert_eq!(tray_action(packed(WM_CONTEXTMENU)), Some(TrayAction::Menu));
+    assert_eq!(tray_action(packed(WM_LBUTTONUP)), None);
+    assert_eq!(tray_action(packed(NIN_SELECT)), Some(TrayAction::Open));
+    assert_eq!(tray_action(packed(NIN_KEYSELECT)), Some(TrayAction::Open));
+    assert_eq!(tray_action(packed(WM_MOUSEMOVE)), None);
 }
 
 #[test]

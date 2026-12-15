@@ -44,7 +44,10 @@ public static class GuardWindow {
         return result.ToInt32() == 1;
     }
     public static void Post(IntPtr window, uint message) {
-        if (window == IntPtr.Zero || !PostMessage(window, message, IntPtr.Zero, IntPtr.Zero))
+        Post(window, message, 0, 0);
+    }
+    public static void Post(IntPtr window, uint message, int w, int l) {
+        if (window == IntPtr.Zero || !PostMessage(window, message, (IntPtr)w, (IntPtr)l))
             throw new Exception("PostMessage failed");
     }
     public static void Click(IntPtr window, int id) {
@@ -81,14 +84,25 @@ function Test-StatusWindow([string]$Stage) {
     [GuardWindow]::Click($window, 12)
     Assert-Eventually 'manual check' { [GuardWindow]::Text($window, 12) -eq 'Проверено' }
     Assert-Eventually 'button restored' { [GuardWindow]::Text($window, 12) -eq 'Проверить сейчас' }
-    [GuardWindow]::Click($window, 4)
-    Assert-Eventually 'hide' { ![GuardWindow]::IsWindowVisible($window) }
+    [GuardWindow]::Post($window, 0x112, 0xf020, 0)
+    Assert-Eventually 'minimize to tray' { ![GuardWindow]::IsWindowVisible($window) -and !$app.HasExited }
     $second = [Diagnostics.Process]::Start($installed, '--start')
     Assert-Eventually 'open existing instance' { $second.HasExited -and [GuardWindow]::IsWindowVisible($window) }
     [GuardWindow]::Post($window, 0x10)
-    Assert-Eventually 'close to tray' { ![GuardWindow]::IsWindowVisible($window) }
-    [GuardWindow]::Post($window, 0x800d)
-    Assert-Eventually 'exit' { $app.HasExited -and $app.ExitCode -eq 0 }
+    Assert-Eventually 'close to tray' { ![GuardWindow]::IsWindowVisible($window) -and !$app.HasExited }
+    # Уведомления значка версии 4. В старшем слове передаётся его идентификатор.
+    [GuardWindow]::Post($window, 0x800c, 0, 0x1007b)
+    Assert-Eventually 'tray context menu' {
+        $script:popup = [GuardWindow]::FindWindow('#32768', $null)
+        [GuardWindow]::Owner($popup) -eq $app.Id -and [GuardWindow]::IsWindowVisible($popup)
+    }
+    [GuardWindow]::Post($window, 0x1f)
+    Assert-Eventually 'dismiss menu' { ![GuardWindow]::IsWindowVisible($popup) }
+    [GuardWindow]::Post($window, 0x800c, 0, 0x10400)
+    Assert-Eventually 'reopen from tray' { [GuardWindow]::IsWindowVisible($window) }
+    if ([GuardWindow]::Text($window, 5) -ne 'Выход') { throw 'Exit button not found' }
+    [GuardWindow]::Click($window, 5)
+    Assert-Eventually 'exit button' { $app.HasExited -and $app.ExitCode -eq 0 }
 }
 
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'BirmanGuard'
@@ -161,15 +175,16 @@ if ($UpgradeFrom) {
         '9C7DB01BB3AE5B455CA14E0B7E697DC206263F96391230F696FF530FF60CCD92' { '0.1.0' }
         '6316CB01BCB6779DC47146BB5880A66E8103C6B37005064720E4379E16A19365' { '0.1.1' }
         '1F96021594F8209563B4DE00C1D9B2BF64A4579B461D1774562B6538321574D5' { '0.2.0' }
+        '8C3B61692AEE4A3A4F15798A96B534B454CB636B5D9099EF73271A92FEB49A5F' { '0.2.1' }
         default { throw 'Expected a released installer from GitHub' }
     }
     $previous = [Diagnostics.Process]::Start((Resolve-Path -LiteralPath $UpgradeFrom).Path)
-    $title = if ($version -eq '0.2.0') { 'Установка BirmanGuard' } else { 'BirmanGuard' }
+    $title = if ($version -like '0.2.*') { 'Установка BirmanGuard' } else { 'BirmanGuard' }
     Assert-Eventually "setup $version" {
         $script:dialog = [GuardWindow]::FindWindow('#32770', $title)
         [GuardWindow]::Owner($dialog) -eq $previous.Id -and [GuardWindow]::IsWindowVisible($dialog)
     } 15
-    if ($version -eq '0.2.0') {
+    if ($version -like '0.2.*') {
         [GuardWindow]::Click($dialog, 106)
         Assert-Eventually 'disable startup' { ![GuardWindow]::Checked($dialog, 106) }
         [GuardWindow]::Click($dialog, 1)
@@ -190,7 +205,7 @@ if ($UpgradeFrom) {
     [GuardWindow]::Click($dialog, 2)
     Assert-Eventually 'cancel upgrade' { $setup.HasExited -and $setup.ExitCode -eq 0 }
     if ($old.HasExited -or (Get-FileHash $installed).Hash -ne $hash) { throw 'Cancellation changed the existing installation' }
-    Test-Setup $true ($version -ne '0.2.0') $version
+    Test-Setup $true ($version -notlike '0.2.*') $version
     if (!$old.HasExited -or ![IO.File]::ReadAllText($log).StartsWith($original)) { throw 'Old process still running or log lost' }
     if (Get-ChildItem (Split-Path -Parent $installed) -Filter 'update-*') { throw 'Temporary update files left behind' }
     Write-Output "PASS upgrade from $version, preserved settings and log"

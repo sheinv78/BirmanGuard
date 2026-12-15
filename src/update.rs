@@ -19,6 +19,10 @@ const RELEASES: &[(&str, &str)] = &[
         "0.2.0",
         "1f96021594f8209563b4de00c1d9b2bf64a4579b461d1774562b6538321574d5",
     ),
+    (
+        "0.2.1",
+        "8c3b61692aee4a3a4f15798a96b534b454cb636b5d9099ef73271a92feb49a5f",
+    ),
 ];
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
