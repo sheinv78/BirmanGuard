@@ -225,10 +225,11 @@ fn strict_registration() {
 
 #[test]
 fn worker_handles_burst_pause_during_warning_resume_and_stop() {
-    use crate::monitor::{Command, REPORT, run_with};
+    use crate::monitor::{Command, REPORT, Update, run_with};
     use std::{sync::mpsc, time::Duration};
     let (tx, rx) = mpsc::channel();
     let (updates, reports) = mpsc::channel();
+    let (completed, completions) = mpsc::channel();
     let (opened, checks) = mpsc::channel();
     let (states, next) = mpsc::channel();
     let log = std::env::temp_dir().join(format!("birman-test-{}.log", std::process::id()));
@@ -237,10 +238,11 @@ fn worker_handles_burst_pause_during_warning_resume_and_stop() {
         run_with(
             rx,
             &path,
-            || {
-                updates
+            |update| match update {
+                Update::Report => updates
                     .send(REPORT.lock().unwrap().as_ref().unwrap().color)
-                    .is_ok()
+                    .is_ok(),
+                Update::Checked(id, success) => completed.send((id, success)).is_ok(),
             },
             || {
                 opened.send(()).unwrap();
@@ -260,9 +262,14 @@ fn worker_handles_burst_pause_during_warning_resume_and_stop() {
         tx.send(Command::Changed).unwrap();
     }
     expect(3);
+    tx.send(Command::Check(1)).unwrap();
     tx.send(Command::Changed).unwrap();
     tx.send(Command::Pause(true)).unwrap();
     assert_eq!(reports.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+    assert_eq!(
+        completions.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (1, true)
+    );
     states.send(dirty()).unwrap();
     tx.send(Command::Pause(false)).unwrap();
     expect(3);
@@ -274,8 +281,13 @@ fn worker_handles_burst_pause_during_warning_resume_and_stop() {
     }
     checks.recv_timeout(Duration::from_secs(3)).unwrap();
     states.send(clean()).unwrap();
-    tx.send(Command::Check).unwrap();
+    tx.send(Command::Check(2)).unwrap();
     checks.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        completions.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (2, true)
+    );
+    assert!(completions.try_recv().is_err());
     tx.send(Command::Stop).unwrap();
     worker.join().unwrap();
     assert!(reports.try_recv().is_err());

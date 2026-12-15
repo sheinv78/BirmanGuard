@@ -1,6 +1,14 @@
-//! All registrations and handles belong to the window thread.
+//! Ожидание уведомлений реестра и проверка отклика окна в отдельном потоке.
+use crate::monitor::{self, Command};
 use std::{
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
     ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::{
@@ -9,7 +17,7 @@ use windows_sys::{
         System::{
             Registry::*,
             RemoteDesktop::*,
-            Threading::{CreateEventW, INFINITE},
+            Threading::{CreateEventW, WaitForMultipleObjects},
         },
         UI::WindowsAndMessaging::*,
     },
@@ -62,7 +70,7 @@ impl Watch {
     }
 }
 
-pub struct Subscriptions {
+struct Subscriptions {
     window: HWND,
     session: bool,
     keys: [Option<Watch>; KEYS.len()],
@@ -78,7 +86,7 @@ impl Drop for Subscriptions {
     }
 }
 impl Subscriptions {
-    pub fn new(window: HWND) -> Self {
+    fn new(window: HWND) -> Self {
         let mut s = Self {
             window,
             session: false,
@@ -105,55 +113,126 @@ impl Subscriptions {
         self.keys.iter().flatten().count() > before
     }
 
-    // Wait on registry events and the window queue together. Missing keys or
-    // Remote Desktop Services at logon must not prevent normal HKL checks.
-    pub fn wait(&mut self) -> bool {
-        let mut handles = [null_mut(); KEYS.len()];
+    fn wait(&mut self, stop: &OwnedHandle, deadline: Instant) -> Signal {
+        let mut handles = [null_mut(); KEYS.len() + 1];
+        handles[0] = stop.as_raw_handle();
         let mut indices = [0; KEYS.len()];
         let mut count = 0;
         for (i, watch) in self.keys.iter().enumerate() {
             if let Some(w) = watch {
-                handles[count] = w.event;
+                handles[count + 1] = w.event;
                 indices[count] = i;
                 count += 1;
             }
         }
-        let timeout = if self.session && count == KEYS.len() {
-            INFINITE
-        } else {
-            let now = Instant::now();
-            if now >= self.retry {
-                return self.connect();
-            }
-            (self.retry - now).as_millis() as u32 + 1
-        };
-        let result = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                count as u32,
-                handles.as_ptr(),
-                timeout,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
-        };
+        let now = Instant::now();
+        if (!self.session || count != KEYS.len()) && now >= self.retry && self.connect() {
+            return Signal::Changed;
+        }
+        let timeout = deadline.saturating_duration_since(now).as_millis() as u32 + 1;
+        let result =
+            unsafe { WaitForMultipleObjects(count as u32 + 1, handles.as_ptr(), 0, timeout) };
+        if result == WAIT_OBJECT_0 {
+            return Signal::Stop;
+        }
         if result == WAIT_FAILED {
-            // Keep serving the window, even if a registry handle failed.
             self.keys = [None, None];
             std::thread::sleep(Duration::from_millis(100));
             self.retry = Instant::now() + Duration::from_secs(60);
-            return true;
+            return Signal::Changed;
         }
-        if result < count as u32 {
-            let i = indices[result as usize];
-            // Notifications are one-shot. Reopen by name in case the key was
-            // deleted and recreated, before asking the worker for a snapshot.
+        if result <= count as u32 {
+            let i = indices[result as usize - 1];
+            // Подписка одноразовая. Раздел за это время могли удалить и создать заново.
             self.keys[i] = Watch::open(KEYS[i]);
             if self.keys[i].is_none() {
                 self.retry = Instant::now() + Duration::from_secs(60);
             }
-            return true;
+            return Signal::Changed;
         }
-        false
+        Signal::Timeout
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Signal {
+    Stop,
+    Changed,
+    Timeout,
+}
+
+pub fn stop_event() -> io::Result<OwnedHandle> {
+    let handle = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub const PING: u32 = WM_APP + 17;
+static LAST_MESSAGE: AtomicU32 = AtomicU32::new(0);
+
+pub fn record_message(message: u32) {
+    LAST_MESSAGE.store(message, Relaxed);
+}
+
+static PENDING: AtomicBool = AtomicBool::new(false);
+pub fn acknowledge() {
+    PENDING.store(false, Relaxed);
+}
+
+const INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Heartbeat {
+    delayed: bool,
+}
+impl Heartbeat {
+    fn tick(&mut self, pending: bool, path: &Path) {
+        if self.delayed != pending {
+            self.delayed = pending;
+            if pending {
+                monitor::log(
+                    path,
+                    &format!(
+                        "UI did not acknowledge a message within {} seconds (version {}, last message 0x{:04X})",
+                        INTERVAL.as_secs(),
+                        env!("CARGO_PKG_VERSION"),
+                        LAST_MESSAGE.load(Relaxed)
+                    ),
+                );
+            } else {
+                monitor::log(path, "UI is responding again");
+            }
+        }
+    }
+}
+
+pub fn run(window: usize, stop: &OwnedHandle, tx: Sender<Command>, path: &Path) {
+    let window = window as HWND;
+    let mut subscriptions = Subscriptions::new(window);
+    let mut heartbeat = Heartbeat::default();
+    let mut next = Instant::now();
+    loop {
+        if Instant::now() >= next {
+            // В очереди может быть только один запрос отклика, даже если окно зависло.
+            let pending = PENDING.swap(true, Relaxed);
+            if !pending && unsafe { PostMessageW(window, PING, 0, 0) } == 0 {
+                acknowledge();
+                monitor::log(path, "Failed to post UI heartbeat");
+            }
+            heartbeat.tick(pending, path);
+            next = Instant::now() + INTERVAL;
+        }
+        match subscriptions.wait(stop, next) {
+            Signal::Stop => break,
+            Signal::Changed => {
+                if tx.send(Command::Changed).is_err() {
+                    break;
+                }
+            }
+            Signal::Timeout => (),
+        }
     }
 }
 
@@ -166,10 +245,46 @@ fn registry_signal_rearms_watch_without_writing_to_profile() {
         keys: [Watch::open(KEYS[0]), None],
         retry: Instant::now() + Duration::from_secs(5),
     };
+    let stop = stop_event().unwrap();
     for _ in 0..3 {
         let event = subscriptions.keys[0].as_ref().unwrap().event;
         assert_ne!(unsafe { SetEvent(event) }, 0);
-        assert!(subscriptions.wait());
+        assert_eq!(
+            subscriptions.wait(&stop, Instant::now() + INTERVAL),
+            Signal::Changed
+        );
         assert_ne!(subscriptions.keys[0].as_ref().unwrap().event, event);
     }
+    assert_eq!(subscriptions.wait(&stop, Instant::now()), Signal::Timeout);
+    assert_ne!(unsafe { SetEvent(stop.as_raw_handle()) }, 0);
+    assert_eq!(
+        subscriptions.wait(&stop, Instant::now() + INTERVAL),
+        Signal::Stop
+    );
+}
+
+#[test]
+fn delayed_window_logs_once_and_reports_recovery() {
+    let path = std::env::temp_dir().join(format!("birman-heartbeat-{}.log", std::process::id()));
+    let mut heartbeat = Heartbeat::default();
+    for pending in [false, false, true, true, true, false, false] {
+        heartbeat.tick(pending, &path);
+    }
+    let lines = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    assert!(
+        lines
+            .lines()
+            .next()
+            .unwrap()
+            .contains("UI did not acknowledge")
+    );
+    assert!(
+        lines
+            .lines()
+            .last()
+            .unwrap()
+            .contains("UI is responding again")
+    );
 }

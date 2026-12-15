@@ -1,10 +1,11 @@
 use crate::{
     Result, install,
-    monitor::{self, Command, Report},
-    wide,
+    monitor::{self, Command, Report, Update},
+    watch, wide,
 };
 use std::{
     io,
+    os::windows::io::AsRawHandle,
     ptr::{null, null_mut},
     sync::{
         OnceLock,
@@ -27,6 +28,9 @@ use windows_sys::{
 const CLASS: *const u16 = w!("BirmanGuard.Status.1");
 const REPORT_READY: u32 = WM_APP + 15;
 const TRAY_RETRY: usize = 1;
+const CHECK_RESET: usize = 2;
+const CHECK_DONE: u32 = WM_APP + 16;
+const CHECK_LABEL: &str = "Проверить сейчас";
 const TRAY: u32 = WM_APP + 12;
 const STOP: u32 = WM_APP + 13;
 const OPEN: u32 = WM_APP + 14;
@@ -34,8 +38,11 @@ static TASKBAR: AtomicU32 = AtomicU32::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static TX: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 thread_local! {
-    static LAST:std::cell::RefCell<Option<Report>>=const{std::cell::RefCell::new(None)};
-    static WARNED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};static ADDED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static CHECK_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHECK_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST: std::cell::RefCell<Option<Report>> = const { std::cell::RefCell::new(None) };
+    static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub fn confirm(s: &str) -> bool {
     unsafe {
@@ -174,6 +181,19 @@ fn send(cmd: Command) {
         let _ = tx.send(cmd);
     }
 }
+fn check_label(h: HWND, label: &str, reset_ms: u32) {
+    unsafe {
+        KillTimer(h, CHECK_RESET);
+        let button = GetDlgItem(h, 12);
+        let label = if reset_ms != 0 && SetTimer(h, CHECK_RESET, reset_ms, None) == 0 {
+            CHECK_PENDING.set(false);
+            CHECK_LABEL
+        } else {
+            label
+        };
+        SetWindowTextW(button, wide(label).as_ptr());
+    }
+}
 fn action(h: HWND, id: usize) {
     unsafe {
         match id {
@@ -181,7 +201,12 @@ fn action(h: HWND, id: usize) {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
-            12 => send(Command::Check),
+            12 if !CHECK_PENDING.replace(true) => {
+                check_label(h, "Проверяю…", 30000);
+                let id = CHECK_ID.get().wrapping_add(1);
+                CHECK_ID.set(id);
+                send(Command::Check(id));
+            }
             3 => {
                 send(Command::Pause(!PAUSED.fetch_xor(true, Relaxed)));
                 SetWindowTextW(GetDlgItem(h, 3), wide(pause_label()).as_ptr());
@@ -239,8 +264,29 @@ fn menu(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            watch::PING => watch::acknowledge(),
             WM_COMMAND => action(h, a & 0xffff),
             REPORT_READY => refresh(h),
+            // Запоздалый ответ после тайм-аута не завершает следующую проверку.
+            CHECK_DONE if CHECK_PENDING.get() && CHECK_ID.get() == b as usize => {
+                CHECK_PENDING.set(false);
+                check_label(
+                    h,
+                    if a != 0 {
+                        "Проверено"
+                    } else {
+                        "Ошибка проверки"
+                    },
+                    2000,
+                );
+            }
+            WM_TIMER if a == CHECK_RESET => {
+                if CHECK_PENDING.replace(false) {
+                    check_label(h, "Нет ответа", 2000);
+                } else {
+                    check_label(h, CHECK_LABEL, 0);
+                }
+            }
             WM_TIMER if a == TRAY_RETRY => refresh(h),
             WM_SETTINGCHANGE => send(Command::Changed),
             WM_WTSSESSION_CHANGE if a as u32 == WTS_SESSION_UNLOCK => send(Command::Changed),
@@ -283,8 +329,26 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: WPARAM, b: LPARAM) -> LRESU
     }
     0
 }
+fn pump(h: HWND) -> io::Result<()> {
+    let mut msg = MSG::default();
+    unsafe {
+        loop {
+            match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => return Ok(()),
+                _ => (),
+            }
+            watch::record_message(msg.message);
+            if IsDialogMessageW(h, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 pub fn run(show: bool) -> Result<()> {
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, SetEvent};
     let path = install::root()?;
     std::fs::create_dir_all(&path)?;
     unsafe {
@@ -369,7 +433,7 @@ pub fn run(show: bool) -> Result<()> {
             (21, "Проверяю раскладки…", 22, 16, 438, 34),
             (22, "", 23, 60, 436, 49),
             (23, "", 23, 119, 430, 61),
-            (12, "Проверить сейчас", 22, 187, 175, 36),
+            (12, CHECK_LABEL, 22, 187, 175, 36),
             (3, "Пауза", 207, 187, 115, 36),
             (4, "В трей", 332, 187, 123, 36),
         ] {
@@ -399,48 +463,43 @@ pub fn run(show: bool) -> Result<()> {
             );
         }
         let (tx, rx) = mpsc::channel();
-        TX.set(tx).map_err(|_| "Повторный запуск")?;
-        let mut subscriptions = crate::watch::Subscriptions::new(h);
+        TX.set(tx.clone()).map_err(|_| "Повторный запуск")?;
+        let stop = watch::stop_event()?;
         let window = h as usize;
-        let worker = thread::spawn(move || {
-            monitor::run(rx, &path.join("events.log"), || {
-                PostMessageW(window as HWND, REPORT_READY, 0, 0) != 0
-            })
+        let log = path.join("events.log");
+        let result = thread::scope(|scope| {
+            scope.spawn(|| watch::run(window, &stop, tx, &log));
+            scope.spawn(|| {
+                monitor::run(rx, &log, |update| {
+                    let (message, value, id) = match update {
+                        Update::Report => (REPORT_READY, 0, 0),
+                        Update::Checked(id, success) => (CHECK_DONE, success as usize, id),
+                    };
+                    PostMessageW(window as HWND, message, value, id as isize) != 0
+                })
+            });
+            let added = tray(
+                h,
+                &Report {
+                    color: 4,
+                    tip: "Проверяю раскладки".into(),
+                    ..Default::default()
+                },
+                false,
+            );
+            if show || !added {
+                ShowWindow(h, SW_SHOW);
+            }
+            let result = pump(h);
+            SetEvent(stop.as_raw_handle());
+            send(Command::Stop);
+            result
         });
-        let added = tray(
-            h,
-            &Report {
-                color: 4,
-                tip: "Проверяю раскладки".into(),
-                ..Default::default()
-            },
-            false,
-        );
-        if show || !added {
-            ShowWindow(h, SW_SHOW);
-        }
-        let mut msg = MSG::default();
-        'pump: loop {
-            if subscriptions.wait() {
-                send(Command::Changed);
-            }
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_QUIT {
-                    break 'pump;
-                }
-                if IsDialogMessageW(h, &msg) == 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
-        drop(subscriptions);
-        send(Command::Stop);
-        let _ = worker.join();
         DestroyWindow(h);
         DeleteObject(normal);
         DeleteObject(heading);
         CloseHandle(lock);
+        result?;
     }
     Ok(())
 }
@@ -449,5 +508,68 @@ pub fn run(show: bool) -> Result<()> {
 fn embedded_icons_exist() {
     for id in 1..=4 {
         assert!(!icon(id).is_null(), "Missing icon {id}");
+    }
+}
+
+#[test]
+fn message_loop_recovers_after_delayed_first_dispatch() {
+    use std::time::Instant;
+    use windows_sys::Win32::System::Threading::SetEvent;
+
+    let path = std::env::temp_dir().join(format!("birman-window-{}.log", std::process::id()));
+    let (tx, _rx) = mpsc::channel();
+    let stop = watch::stop_event().unwrap();
+    let wait_for_log = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&path).is_ok_and(|log| log.contains(text)) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(null()),
+            lpszClassName: w!("BirmanGuard.Test.DelayedWindow"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let h = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            class.hInstance,
+            null(),
+        );
+        assert!(!h.is_null());
+        let window = h as usize;
+        let (delayed, recovered) = thread::scope(|scope| {
+            scope.spawn(|| watch::run(window, &stop, tx, &path));
+            // Имитируем зависание до первого чтения очереди скрытого окна.
+            let delayed = wait_for_log("UI did not acknowledge");
+            let observer = scope.spawn(|| {
+                let recovered = wait_for_log("UI is responding again");
+                PostMessageW(window as HWND, STOP, 0, 0);
+                recovered
+            });
+            let result = pump(h);
+            SetEvent(stop.as_raw_handle());
+            result.unwrap();
+            (delayed, observer.join().unwrap())
+        });
+        DestroyWindow(h);
+        UnregisterClassW(class.lpszClassName, class.hInstance);
+        let _ = std::fs::remove_file(path);
+        assert!(delayed && recovered);
     }
 }

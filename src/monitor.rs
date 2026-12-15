@@ -17,8 +17,13 @@ use std::{
 pub enum Command {
     Changed,
     Pause(bool),
-    Check,
+    Check(usize),
     Stop,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Report,
+    Checked(usize, bool),
 }
 #[derive(Default, Clone, PartialEq)]
 pub struct Report {
@@ -31,7 +36,9 @@ pub struct Report {
 }
 pub static REPORT: Mutex<Option<Report>> = Mutex::new(None);
 
-fn log(path: &Path, s: &str) {
+pub(crate) fn log(path: &Path, s: &str) {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap();
     if fs::metadata(path).is_ok_and(|m| m.len() > 256 * 1024) {
         let _ = fs::rename(path, path.with_extension("old"));
     }
@@ -119,19 +126,19 @@ impl Schedule {
     }
 }
 
-fn publish(report: Report, notify: &impl Fn() -> bool) {
+fn publish(report: Report, notify: &impl Fn(Update) -> bool) {
     let mut current = REPORT.lock().unwrap();
     if current.as_ref() != Some(&report) {
         *current = Some(report);
         drop(current);
-        if !notify() {
+        if !notify(Update::Report) {
             // Queue full: allow the next check to post the same result again.
             *REPORT.lock().unwrap() = None;
         }
     }
 }
 
-pub fn run(rx: Receiver<Command>, path: &Path, notify: impl Fn() -> bool) {
+pub fn run(rx: Receiver<Command>, path: &Path, notify: impl Fn(Update) -> bool) {
     run_with(
         rx,
         path,
@@ -144,13 +151,14 @@ pub fn run(rx: Receiver<Command>, path: &Path, notify: impl Fn() -> bool) {
 pub(crate) fn run_with<S: System>(
     rx: Receiver<Command>,
     path: &Path,
-    notify: impl Fn() -> bool,
+    notify: impl Fn(Update) -> bool,
     open: impl Fn() -> Result<S>,
     read_loaded: impl Fn() -> Result<Vec<usize>>,
 ) {
     let mut schedule = Schedule::new(Instant::now());
 
     let mut paused = false;
+    let mut manual = None;
     let mut retry: Option<Instant> = None;
     let mut failures = 0u32;
     let mut last_error = String::new();
@@ -165,8 +173,10 @@ pub(crate) fn run_with<S: System>(
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Changed) => schedule.changed(Instant::now()),
                 Ok(command) => {
-                    if let Command::Pause(p) = command {
-                        paused = p;
+                    match command {
+                        Command::Pause(p) => paused = p,
+                        Command::Check(id) => manual = Some(id),
+                        _ => unreachable!(),
                     }
                     retry = None;
                     schedule.full = Instant::now();
@@ -222,8 +232,9 @@ pub(crate) fn run_with<S: System>(
                             stop = true;
                             return Err("Остановка".into());
                         }
-                        // fix reads a fresh snapshot before making any changes.
-                        Ok(Command::Changed | Command::Check) => (),
+                        // Исправление само читает свежий снимок. Подтверждаем проверку после него.
+                        Ok(Command::Check(id)) => manual = Some(id),
+                        Ok(Command::Changed) => (),
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
@@ -308,6 +319,7 @@ pub(crate) fn run_with<S: System>(
                 retry
             },
         );
+        let success = result.is_ok();
         let report = result.unwrap_or_else(|e| Report {
             color: 4,
             notify: false,
@@ -325,6 +337,11 @@ pub(crate) fn run_with<S: System>(
             last = line;
         }
         publish(report, &notify);
+        if let Some(id) = manual.take()
+            && !notify(Update::Checked(id, success))
+        {
+            log(path, "Failed to deliver manual check completion");
+        }
     }
     log(path, "Мониторинг остановлен");
 }
